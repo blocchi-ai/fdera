@@ -54,6 +54,7 @@ mod dashboard {
         Board,
         Worktrees,
         WorkItem(i64),
+        ReleasePlan(String),
         Review(i64),
         Edit,
         Save,
@@ -357,7 +358,14 @@ mod dashboard {
                     ));
                 }
             } else {
-                c.text(x, 217, w, 16, WHITE, true, if state.inbox {"Requests and handoffs"} else {"Work items · select a row for details or review"});
+                c.text(x, 217, w - 155, 16, WHITE, true, if state.inbox {"Requests and handoffs"} else {"Work items · select a row for details or review"});
+                if !state.inbox && !state.busy {
+                    if let Some(path) = state.selected.clone() {
+                        c.rect(x + w - 140, 208, 140, 37, PANEL, 12);
+                        c.text(x + w - 125, 216, 120, 15, MINT, true, "Plan deploy");
+                        state.buttons.push((RECT {left:x+w-140,top:208,right:x+w,bottom:245}, Action::ReleasePlan(path)));
+                    }
+                }
             }
             let top = 260;
             let row = 64;
@@ -530,6 +538,24 @@ mod dashboard {
             Action::Refresh => refresh(hwnd),
             Action::Details(detail) => {
                 MessageBoxW(hwnd, wide(&detail).as_ptr(), wide("Fdera").as_ptr(), MB_OK);
+            }
+            Action::ReleasePlan(path) => {
+                let question=format!("Project: {path}\nRequest a READ-ONLY release preflight. No deployment, merge or migration will be executed.\n\nYes: staging. No: production. Cancel: do nothing.");
+                let choice=MessageBoxW(hwnd,wide(&question).as_ptr(),wide("Fdera · Plan deploy").as_ptr(),MB_YESNOCANCEL | MB_DEFBUTTON3);
+                if choice == IDYES || choice == IDNO {
+                    let environment=if choice==IDYES {"staging"} else {"production"};
+                    let question=format!("Prepare {environment} release assessment?\nYes: Claude. No: Codex. Cancel: do nothing.");
+                    let recipient=MessageBoxW(hwnd,wide(&question).as_ptr(),wide("Fdera · Recipient").as_ptr(),MB_YESNOCANCEL | MB_DEFBUTTON3);
+                    if recipient==IDYES || recipient==IDNO {
+                        let target=if recipient==IDYES {"claude"} else {"codex"};
+                        let message=match workboard::request_release_plan(&path,environment,target) {
+                            Ok(id)=>format!("Release assessment #{id} queued. Approve in Inbox. This is planning only, not a deployment."),
+                            Err(e)=>e.to_string(),
+                        };
+                        MessageBoxW(hwnd,wide(&message).as_ptr(),wide("Fdera").as_ptr(),MB_OK);
+                        refresh(hwnd);
+                    }
+                }
             }
             Action::WorkItem(id) => {
                 let item = STATE.with(|cell| cell.borrow().board.items.iter().find(|i| i.id == id).cloned());
