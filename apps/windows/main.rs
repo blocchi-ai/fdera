@@ -12,7 +12,7 @@ fn main() {
 
 #[cfg(windows)]
 mod dashboard {
-    use fdera_core::{projects, queue};
+    use fdera_core::{projects, queue, workboard};
     use std::{
         cell::RefCell,
         ptr::{null, null_mut},
@@ -51,6 +51,9 @@ mod dashboard {
         Refresh,
         Filter(bool),
         Inbox,
+        Board,
+        Worktrees,
+        WorkItem(i64),
         Review(i64),
         Edit,
         Save,
@@ -61,6 +64,8 @@ mod dashboard {
     #[derive(Default)]
     struct State {
         data: projects::Inventory,
+        board: workboard::Board,
+        worktrees: bool,
         requests: Vec<queue::Request>,
         selected: Option<String>,
         dirty: bool,
@@ -72,7 +77,7 @@ mod dashboard {
         buttons: Vec<(RECT, Action)>,
     }
     thread_local! {static STATE:RefCell<State>=RefCell::new(State::default());}
-    static READY: Mutex<Option<(projects::Inventory, Vec<queue::Request>)>> = Mutex::new(None);
+    static READY: Mutex<Option<(projects::Inventory, workboard::Board, Vec<queue::Request>)>> = Mutex::new(None);
     unsafe fn refresh(hwnd: HWND) {
         if STATE.with(|state| std::mem::replace(&mut state.borrow_mut().busy, true)) {
             return;
@@ -81,11 +86,12 @@ mod dashboard {
         let address = hwnd as usize;
         std::thread::spawn(move || {
             let mut data = projects::inventory(&saved());
+            let board = workboard::scan(&data);
             let rows = queue::list().unwrap_or_else(|e| {
                 data.errors.push(format!("Inbox: {e}"));
                 vec![]
             });
-            *READY.lock().unwrap() = Some((data, rows));
+            *READY.lock().unwrap() = Some((data, board, rows));
             PostMessageW(address as HWND, WM_APP, 0, 0);
         });
     }
@@ -172,9 +178,14 @@ mod dashboard {
             .count();
         for (i, (label, active, action)) in [
             (
+                "Work board".to_owned(),
+                !state.inbox && !state.worktrees && state.selected.is_none(),
+                Action::Board,
+            ),
+            (
                 "All worktrees".to_owned(),
-                !state.inbox && state.selected.is_none(),
-                Action::Select(None),
+                !state.inbox && state.worktrees && state.selected.is_none(),
+                Action::Worktrees,
             ),
             (
                 format!("Inbox     {pending} pending"),
@@ -200,9 +211,9 @@ mod dashboard {
             );
             hit(state, 14, y, 194, 40, action);
         }
-        c.text(28, 219, 160, 12, DIM, true, "PROJECTS");
+        c.text(28, 254, 160, 12, DIM, true, "PROJECTS");
         for (i, p) in state.data.projects.iter().enumerate() {
-            let y = 250 + i as i32 * 43;
+            let y = 283 + i as i32 * 43;
             if y > height - 115 {
                 break;
             }
@@ -244,8 +255,8 @@ mod dashboard {
             state
                 .selected
                 .as_deref()
-                .and_then(|s| s.rsplit('/').next())
-                .unwrap_or("Worktrees")
+                .and_then(|s| s.rsplit(['/', '\\']).next())
+                .unwrap_or(if state.worktrees { "Worktrees" } else { "Work board" })
         };
         c.text(x, 46, w - 140, 31, WHITE, true, title);
         if state.editing {
@@ -296,12 +307,20 @@ mod dashboard {
                 .flat_map(|p| &p.trees)
                 .filter(|t| t["behind"].as_u64().unwrap_or(0) > 0)
                 .count();
+            let items: Vec<_> = state.board.items.iter()
+                .filter(|i| state.selected.as_ref().is_none_or(|p| p == &i.project)).collect();
+            let metrics = if state.inbox {
+                [("Pending", pending, GOLD), ("Requests", state.requests.len(), MINT),
+                 ("Completed", state.requests.iter().filter(|r|r.state=="completed").count(), LILAC)]
+            } else if state.worktrees {
+                [("Worktrees", count, MINT), ("Modified", modified, GOLD), ("Behind upstream", behind, LILAC)]
+            } else {
+                [("Observed work", items.len(), MINT),
+                 ("Blocked", items.iter().filter(|i| i.stage=="Blocked").count(), GOLD),
+                 ("Stale / partial", items.iter().filter(|i| i.stale).count(), LILAC)]
+            };
             let card = (w - 28) / 3;
-            for (i, (label, n, color)) in [
-                ("Worktrees", count, MINT),
-                ("Modified", modified, GOLD),
-                ("Behind upstream", behind, LILAC),
-            ]
+            for (i, (label, n, color)) in metrics
             .into_iter()
             .enumerate()
             {
@@ -311,7 +330,7 @@ mod dashboard {
                 c.text(left + 18, 139, card - 32, 30, color, true, &n.to_string());
                 c.rect(left + card - 28, 123, 9, 9, color, 9);
             }
-            if !state.inbox {
+            if !state.inbox && state.worktrees {
                 for (i, label) in ["All", "Modified"].iter().enumerate() {
                     let left = x + i as i32 * 62;
                     let active = state.dirty == (i == 1);
@@ -338,7 +357,7 @@ mod dashboard {
                     ));
                 }
             } else {
-                c.text(x, 217, w, 16, WHITE, true, "Requests and handoffs");
+                c.text(x, 217, w, 16, WHITE, true, if state.inbox {"Requests and handoffs"} else {"Work items · select a row for details or review"});
             }
             let top = 260;
             let row = 64;
@@ -354,12 +373,21 @@ mod dashboard {
                     Action::Details(error.clone()),
                 ));
             }
-            if state.inbox {
+            if !state.inbox && !state.worktrees {
+                for error in &state.board.errors {
+                    entries.push((error.clone(), "Workboard source".into(), String::new(), "Partial".into(), GOLD, Action::Details(error.clone())));
+                }
+                for i in items {
+                    let project = i.project.rsplit(['/', '\\']).next().unwrap_or(&i.project);
+                    entries.push((i.title.clone(), format!("{} / {} · {}",project,i.workstream,i.next_action), format!("{} agents*",i.observed_agents.len()), i.stage.clone(), if i.stale || i.stage=="Blocked" {GOLD} else {LILAC}, Action::WorkItem(i.id)));
+                }
+            } else if state.inbox {
                 for r in &state.requests {
                     entries.push((
                         r.title.clone(),
                         format!(
-                            "{} → {}",
+                            "{} · {} → {}",
+                            r.repo.rsplit(['/', '\\']).next().unwrap_or(&r.repo),
                             r.sender.as_deref().unwrap_or(&r.kind),
                             r.target.as_deref().unwrap_or("Human")
                         ),
@@ -438,6 +466,8 @@ mod dashboard {
                         "Reading repositories…"
                     } else if state.inbox {
                         "Your inbox is empty."
+                    } else if !state.worktrees {
+                        "No observed work. Add projects or refresh; missing evidence is not completion."
                     } else if state.dirty {
                         "No modified worktrees."
                     } else {
@@ -500,6 +530,25 @@ mod dashboard {
             Action::Refresh => refresh(hwnd),
             Action::Details(detail) => {
                 MessageBoxW(hwnd, wide(&detail).as_ptr(), wide("Fdera").as_ptr(), MB_OK);
+            }
+            Action::WorkItem(id) => {
+                let item = STATE.with(|cell| cell.borrow().board.items.iter().find(|i| i.id == id).cloned());
+                if let Some(i) = item {
+                    let artifacts = i.artifacts.iter().map(|a| format!("{} #{}: {} [{}]\n{}",a.kind,a.number,a.title,a.state,a.url)).collect::<Vec<_>>().join("\n");
+                    let agents = if i.observed_agents.is_empty() { "Unknown / no checkout evidence".into() } else { i.observed_agents.join("\n") };
+                    let details = format!("{}\n{} / {}\nStatus: {}\nNext: {}\n\nArtifacts:\n{}\n\nWorktrees:\n{}\n\nObserved agents (not assignments):\n{}",i.title,i.project,i.workstream,i.stage,i.next_action,artifacts,i.worktrees.join("\n"),agents);
+                    let prompt = if i.stale { details } else { format!("{details}\n\nQueue a read-only review? Yes: Claude. No: Codex. Cancel: leave unchanged.") };
+                    let choice = MessageBoxW(hwnd,wide(&prompt).as_ptr(),wide("Fdera · Work item").as_ptr(),if i.stale { MB_OK } else { MB_YESNOCANCEL | MB_DEFBUTTON3 });
+                    if !i.stale && (choice == IDYES || choice == IDNO) {
+                        let target=if choice==IDYES {"claude"} else {"codex"};
+                        let message=match workboard::request_review(id,target) {
+                            Ok(n)=>format!("Review request #{n} queued. Approve it in Inbox; recipient must poll the handoff."),
+                            Err(e)=>e.to_string(),
+                        };
+                        MessageBoxW(hwnd,wide(&message).as_ptr(),wide("Fdera").as_ptr(),MB_OK);
+                        refresh(hwnd);
+                    }
+                }
             }
             Action::Review(id) => {
                 let question = STATE.with(|cell| {
@@ -604,6 +653,8 @@ mod dashboard {
                         s.inbox = false;
                         s.dirty = false;
                     }
+                    Action::Board => { s.worktrees = false; s.inbox = false; s.selected = None; s.dirty = false; }
+                    Action::Worktrees => { s.worktrees = true; s.inbox = false; s.selected = None; s.dirty = false; }
                     Action::Filter(dirty) => s.dirty = dirty,
                     Action::Inbox => {
                         s.inbox = true;
@@ -647,7 +698,7 @@ mod dashboard {
                 refresh(hwnd);
             }
             WM_APP => {
-                if let Some((data, requests)) = READY.lock().unwrap().take() {
+                if let Some((data, board, requests)) = READY.lock().unwrap().take() {
                     STATE.with(|cell| {
                         let mut s = cell.borrow_mut();
                         if !data
@@ -658,6 +709,7 @@ mod dashboard {
                             s.selected = None;
                         }
                         s.data = data;
+                        s.board = board;
                         s.requests = requests;
                         s.busy = false;
                     });
