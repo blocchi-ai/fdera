@@ -613,7 +613,6 @@ mod dashboard {
                             STATE.with(|s| {let mut s=s.borrow_mut();s.editing=true;s.answer_question=Some(id);});
                             SetWindowTextW(editor,wide("").as_ptr());
                             ShowWindow(editor,SW_SHOW);
-                            SetFocus(editor);
                         } else if choice==IDNO {
                             if let Err(e)=queue::decide(id,false) {
                                 MessageBoxW(hwnd,wide(&e.to_string()).as_ptr(),wide("Fdera").as_ptr(),MB_OK);
