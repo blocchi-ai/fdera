@@ -2,7 +2,7 @@
 //! this is not a permission bridge or proof of control over a provider's native thread.
 use crate::{handoffs, queue, workboard};
 use anyhow::{ensure, Context, Result};
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -94,7 +94,7 @@ fn question(c:&mut Connection,s:&Session,item:i64,key:&str,title:&str,body:&str)
     ensure!(valid(key,128)&&valid(title,200)&&valid(body,32000),"Invalid question");
     let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     item_scope(&tx,s,item)?;
-    let existing:Option<i64>=rusqlite::OptionalExtension::optional(tx.query_row("SELECT request_id FROM wb_questions WHERE session_id=? AND question_key=?",params![s.id,key],|r|r.get(0)))?;
+    let existing:Option<i64>=tx.query_row("SELECT request_id FROM wb_questions WHERE session_id=? AND question_key=?",params![s.id,key],|r|r.get(0)).optional()?;
     if let Some(id)=existing {
         let same:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM requests r JOIN wb_request_context x ON x.request_id=r.id WHERE r.id=? AND r.title=? AND r.body=? AND x.work_item_id=?)",params![id,title,body,item],|r|r.get(0))?;
         ensure!(same,"Question key reused with different content");
@@ -108,8 +108,11 @@ fn question(c:&mut Connection,s:&Session,item:i64,key:&str,title:&str,body:&str)
 }
 /// Human-operated UI/CLI only. A reply is not a provider permission approval.
 pub fn answer(id:i64,answer:&str)->Result<()>{
-    ensure!(valid(answer,32000),"Invalid answer");
     let mut c=queue::db()?;schema(&c)?;
+    answer_on(&mut c,id,answer)
+}
+fn answer_on(c:&mut Connection,id:i64,answer:&str)->Result<()>{
+    ensure!(valid(answer,32000),"Invalid answer");
     let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let n=tx.execute("UPDATE requests SET state='answered' WHERE id=? AND kind='session_question' AND state='pending' AND EXISTS(SELECT 1 FROM wb_questions WHERE request_id=?)",params![id,id])?;
     ensure!(n==1,"Question no longer pending");
@@ -117,9 +120,8 @@ pub fn answer(id:i64,answer:&str)->Result<()>{
     tx.commit()?;Ok(())
 }
 pub fn context(id:i64)->Result<Option<String>>{
-    use rusqlite::OptionalExtension;
     let c=queue::db()?;schema(&c)?;
-    Ok(c.query_row("SELECT i.title || ' / ' || i.workstream || ' / ' || s.label || CASE WHEN q.acknowledged_at IS NULL THEN '' ELSE ' / response acknowledged' END FROM wb_questions q JOIN wb_request_context x ON x.request_id=q.request_id JOIN wb_items i ON i.id=x.work_item_id JOIN wb_sessions s ON s.id=q.session_id WHERE q.request_id=?",[id],|r|r.get(0)).optional()?)
+    Ok(c.query_row("SELECT i.title || ' / ' || i.workstream || ' / ' || s.label || CASE WHEN q.acknowledged_at IS NULL THEN '' ELSE ' / response acknowledged' END || CASE WHEN q.answer IS NULL THEN '' ELSE char(10) || 'Answer: ' || q.answer END FROM wb_questions q JOIN wb_request_context x ON x.request_id=q.request_id JOIN wb_items i ON i.id=x.work_item_id JOIN wb_sessions s ON s.id=q.session_id WHERE q.request_id=?",[id],|r|r.get(0)).optional()?)
 }
 pub fn assignments(item:i64)->Result<Vec<String>>{
     let c=queue::db()?;schema(&c)?;
@@ -230,6 +232,15 @@ mod tests{
         assert!(question(&mut c,&a,1,"k","Q","Changed").is_err());
         assert!(question(&mut c,&a,2,"k","Q","Body").is_err());
         assert_ne!(question(&mut c,&b,1,"k","Q","Body").unwrap(),id);
+    }
+    #[test]fn answers_are_single_decision(){
+        let (mut c,a,_)=setup();
+        let id=question(&mut c,&a,1,"q","Question","Body").unwrap();
+        answer_on(&mut c,id,"Use local verification only").unwrap();
+        assert!(answer_on(&mut c,id,"Different answer").is_err());
+        let (state,answer):(String,String)=c.query_row("SELECT r.state,q.answer FROM requests r JOIN wb_questions q ON q.request_id=r.id WHERE r.id=?",[id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(state,"answered");
+        assert_eq!(answer,"Use local verification only");
     }
     #[test]fn leases_fence_expired_owners(){
         let (mut c,a,b)=setup();
