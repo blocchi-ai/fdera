@@ -11,6 +11,14 @@ fn main() -> Result<()> {
             if paths.is_empty() { bail!("Usage: fdera projects <repo> [repo ...]"); }
             println!("{}", serde_json::to_string_pretty(&fdera_core::projects::inventory(&paths))?);
         }
+        Some("workboard") => {
+            let paths = args.collect::<Vec<_>>();
+            if paths.is_empty() { bail!("Usage: fdera workboard <repo> [repo ...]"); }
+            let inventory = fdera_core::projects::inventory(&paths);
+            let mut board = fdera_core::workboard::scan(&inventory);
+            board.errors.extend(inventory.errors);
+            println!("{}", serde_json::to_string_pretty(&board)?);
+        }
         Some("status") => {
             let repo = args.next();
             println!("{}", serde_json::to_string_pretty(&discovery::snapshot(repo.as_deref().map(Path::new)))?);
@@ -23,7 +31,7 @@ fn main() -> Result<()> {
         }
         Some("requests") => println!("{}", serde_json::to_string_pretty(&queue::list()?)?),
         Some("run-request") => queue::run_approved(args.next().context("Missing request ID")?.parse()?)?,
-        Some("help") | Some("--help") | None => println!("Fdera\n  projects <repo> [repo ...]\n  status [repo-path]\n  mcp <repo-path>\n  handoffs <provider> <repo-path>\n  requests\n  run-request <approved-id>"),
+        Some("help") | Some("--help") | None => println!("Fdera\n  projects <repo> [repo ...]\n  workboard <repo> [repo ...]\n  status [repo-path]\n  mcp <repo-path>\n  handoffs <provider> <repo-path>\n  requests\n  run-request <approved-id>"),
         _ => bail!("Unknown command; run fdera --help"),
     }
     Ok(())
