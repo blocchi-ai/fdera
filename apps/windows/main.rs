@@ -12,7 +12,7 @@ fn main() {
 
 #[cfg(windows)]
 mod dashboard {
-    use fdera_core::{projects, queue, workboard};
+    use fdera_core::{coordination, projects, queue, workboard};
     use std::{
         cell::RefCell,
         ptr::{null, null_mut},
@@ -72,6 +72,7 @@ mod dashboard {
         dirty: bool,
         inbox: bool,
         editing: bool,
+        answer_question: Option<i64>,
         busy: bool,
         scroll: i32,
         limit: i32,
@@ -249,7 +250,7 @@ mod dashboard {
         let w = width - x - 32;
         c.text(x, 25, w - 150, 12, DIM, true, "LOCAL WORKSPACE");
         let title = if state.editing {
-            "Edit projects"
+            if state.answer_question.is_some() { "Answer agent" } else { "Edit projects" }
         } else if state.inbox {
             "Inbox"
         } else {
@@ -268,10 +269,10 @@ mod dashboard {
             16,
             DIM,
             false,
-            "One full repository path per line. Removing a path only removes it from this list.",
+            if state.answer_question.is_some() {"Type a response to the agent. This is not permission to execute a provider operation."} else {"One full repository path per line. Removing a path only removes it from this list."},
         );
             c.rect(x, height - 74, 138, 40, MINT, 14);
-            c.text(x + 17, height - 65, 120, 15, BG, true, "Save projects");
+            c.text(x + 17, height - 65, 120, 15, BG, true, if state.answer_question.is_some() {"Send answer"} else {"Save projects"});
             hit(state, x, height - 74, 138, 40, Action::Save);
             c.text(x + 164, height - 65, 100, 15, WHITE, true, "Cancel");
             hit(state, x + 150, height - 74, 110, 40, Action::Cancel);
@@ -562,7 +563,9 @@ mod dashboard {
                 if let Some(i) = item {
                     let artifacts = i.artifacts.iter().map(|a| format!("{} #{}: {} [{}]\n{}",a.kind,a.number,a.title,a.state,a.url)).collect::<Vec<_>>().join("\n");
                     let agents = if i.observed_agents.is_empty() { "Unknown / no checkout evidence".into() } else { i.observed_agents.join("\n") };
-                    let details = format!("{}\n{} / {}\nStatus: {}\nNext: {}\n\nArtifacts:\n{}\n\nWorktrees:\n{}\n\nObserved agents (not assignments):\n{}",i.title,i.project,i.workstream,i.stage,i.next_action,artifacts,i.worktrees.join("\n"),agents);
+                    let assignments=coordination::assignments(id).map(|v|if v.is_empty() {"None declared".into()} else {v.join("\n")}).unwrap_or_else(|e|format!("Unavailable: {e}"));
+                    let activity=coordination::activity(id).map(|v|if v.is_empty() {"No reported activity".into()} else {v.join("\n")}).unwrap_or_else(|e|format!("Unavailable: {e}"));
+                    let details = format!("{}\n{} / {}\nStatus: {}\nNext: {}\n\nArtifacts:\n{}\n\nWorktrees:\n{}\n\nObserved agents (not assignments):\n{}\n\nDeclared assignments:\n{}\n\nRecent activity:\n{}",i.title,i.project,i.workstream,i.stage,i.next_action,artifacts,i.worktrees.join("\n"),agents,assignments,activity);
                     let prompt = if i.stale { details } else { format!("{details}\n\nQueue a read-only review? Yes: Claude. No: Codex. Cancel: leave unchanged.") };
                     let choice = MessageBoxW(hwnd,wide(&prompt).as_ptr(),wide("Fdera · Work item").as_ptr(),if i.stale { MB_OK } else { MB_YESNOCANCEL | MB_DEFBUTTON3 });
                     if !i.stale && (choice == IDYES || choice == IDNO) {
@@ -582,6 +585,7 @@ mod dashboard {
                     state.requests.iter().find(|r| r.id == id).map(|r| {
                         (
                             r.state == "pending",
+                            r.kind == "session_question",
                             format!(
                                 "{}   →   {}\n{}\n{}\n\n{}\n\n{}",
                                 r.sender.as_deref().unwrap_or(&r.kind),
@@ -594,7 +598,29 @@ mod dashboard {
                         )
                     })
                 });
-                if let Some((pending, mut message)) = question {
+                if let Some((pending, is_question, mut message)) = question {
+                    if is_question {
+                        match coordination::context(id) {
+                            Ok(Some(context))=>message.push_str(&format!("\n\nContext: {context}")),
+                            Ok(None)=>message.push_str("\n\nContext unavailable"),
+                            Err(e)=>message.push_str(&format!("\n\nContext error: {e}")),
+                        }
+                    }
+                    if pending && is_question {
+                        message.push_str("\n\nYes: write a response. No: reject the request. Cancel: leave pending.");
+                        let choice=MessageBoxW(hwnd,wide(&message).as_ptr(),wide("Fdera · Agent question").as_ptr(),MB_YESNOCANCEL | MB_DEFBUTTON3);
+                        if choice==IDYES {
+                            STATE.with(|s| {let mut s=s.borrow_mut();s.editing=true;s.answer_question=Some(id);});
+                            SetWindowTextW(editor,wide("").as_ptr());
+                            ShowWindow(editor,SW_SHOW);
+                            SetFocus(editor);
+                        } else if choice==IDNO {
+                            if let Err(e)=queue::decide(id,false) {
+                                MessageBoxW(hwnd,wide(&e.to_string()).as_ptr(),wide("Fdera").as_ptr(),MB_OK);
+                            }
+                            refresh(hwnd);
+                        }
+                    } else {
                     if pending {
                         message.push_str(
                             "\nApprove this request? No rejects it. Cancel leaves it pending.",
@@ -621,17 +647,35 @@ mod dashboard {
                         }
                         refresh(hwnd);
                     }
+                    }
                 }
             }
             Action::Edit => {
                 if STATE.with(|s| s.borrow().busy) {
                     return;
                 }
-                STATE.with(|s| s.borrow_mut().editing = true);
+                STATE.with(|s| {let mut s=s.borrow_mut();s.editing=true;s.answer_question=None;});
                 SetWindowTextW(editor, wide(&saved().join("\r\n")).as_ptr());
                 ShowWindow(editor, SW_SHOW);
             }
             Action::Save | Action::Cancel => {
+                let answer_id=STATE.with(|s| s.borrow().answer_question);
+                if let Some(id)=answer_id {
+                    if matches!(action,Action::Save) {
+                        let mut buf=vec![0u16; GetWindowTextLengthW(editor) as usize + 1];
+                        let len=GetWindowTextW(editor,buf.as_mut_ptr(),buf.len() as i32);
+                        let input=String::from_utf16_lossy(&buf[..len as usize]);
+                        if let Err(e)=coordination::answer(id,&input) {
+                            MessageBoxW(hwnd,wide(&e.to_string()).as_ptr(),wide("Answer failed").as_ptr(),MB_OK);
+                            return;
+                        }
+                        refresh(hwnd);
+                    }
+                    ShowWindow(editor,SW_HIDE);
+                    STATE.with(|s| {let mut s=s.borrow_mut();s.editing=false;s.answer_question=None;});
+                    InvalidateRect(hwnd,null(),0);
+                    return;
+                }
                 if matches!(action, Action::Save) {
                     let mut buf = vec![0u16; GetWindowTextLengthW(editor) as usize + 1];
                     let len = GetWindowTextW(editor, buf.as_mut_ptr(), buf.len() as i32);
