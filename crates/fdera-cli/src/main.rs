@@ -24,6 +24,25 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&discovery::snapshot(repo.as_deref().map(Path::new)))?);
         }
         Some("mcp") => { let repo = args.next().context("Usage: fdera mcp <repo-path>")?; mcp::serve(Path::new(&repo), None)?; }
+        Some("release-status") => {
+            let repo=args.next().context("Missing repository")?;
+            println!("{}",serde_json::to_string_pretty(&fdera_core::release::inspect(Path::new(&repo))?)?);
+        }
+        Some("cleanup-preview") => {
+            let paths=args.collect::<Vec<_>>();
+            if paths.is_empty(){bail!("Usage: fdera cleanup-preview <repo> [repo ...]");}
+            println!("{}",serde_json::to_string_pretty(&fdera_core::release::cleanup(&paths))?);
+        }
+        Some("send-instruction") => {
+            let item=args.next().context("Missing work item ID")?.parse()?;
+            let session=args.next().context("Missing session ID")?.parse()?;
+            let instruction=args.next().context("Missing instruction")?;
+            println!("{}",fdera_core::coordination::send_instruction(item,session,&instruction)?);
+        }
+        Some("cancel-instruction") => {
+            let id=args.next().context("Missing command ID")?.parse()?;
+            fdera_core::coordination::cancel_instruction(id)?;
+        }
         Some("session") => {
             let provider=args.next().context("Missing provider")?;
             let repo=args.next().context("Missing repository")?;
@@ -42,7 +61,7 @@ fn main() -> Result<()> {
         }
         Some("requests") => println!("{}", serde_json::to_string_pretty(&queue::list()?)?),
         Some("run-request") => queue::run_approved(args.next().context("Missing request ID")?.parse()?)?,
-        Some("help") | Some("--help") | None => println!("Fdera\n  projects <repo> [repo ...]\n  workboard <repo> [repo ...]\n  status [repo-path]\n  mcp <repo-path>\n  handoffs <provider> <repo-path>\n  session <provider> <repo-path> <session-key>\n  answer <question-id> <answer>\n  requests\n  run-request <approved-id>"),
+        Some("help") | Some("--help") | None => println!("Fdera\n  projects <repo> [repo ...]\n  workboard <repo> [repo ...]\n  status [repo-path]\n  mcp <repo-path>\n  handoffs <provider> <repo-path>\n  release-status <repo>\n  cleanup-preview <repo> [repo ...]\n  send-instruction <item-id> <session-id> <instruction>\n  cancel-instruction <command-id>\n  session <provider> <repo-path> <session-key>\n  answer <question-id> <answer>\n  requests\n  run-request <approved-id>"),
         _ => bail!("Unknown command; run fdera --help"),
     }
     Ok(())
