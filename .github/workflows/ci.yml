@@ -13,9 +13,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
       - run: cargo test --workspace --exclude fdera-desktop
       - run: cargo build -p fdera-cli
+      - run: node --test scripts/handoffs.test.mjs scripts/projects.test.cjs
       - run: npm install
         working-directory: apps/desktop
       - run: npm run build

@@ -1,6 +1,6 @@
 //! Minimal MCP JSON-RPC stdio transport. No shell, approval or destructive tools are exposed.
 use anyhow::{anyhow, Result};
-use fdera_core::{discovery, queue};
+use fdera_core::{discovery, handoffs, queue};
 use serde_json::{json, Value};
 use std::{io::{self, BufRead, Write}, path::Path};
 
@@ -30,7 +30,7 @@ fn call(name: &str, args: &Value, repo: &Path) -> Result<Value> {
 }
 fn response(id: Value, result: Value) -> Value { json!({"jsonrpc":"2.0","id":id,"result":result}) }
 fn error(id: Value, code: i64, msg: &str) -> Value { json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":msg}}) }
-fn handle(msg: Value, repo: &Path) -> Option<Value> {
+fn handle(msg: Value, repo: &Path, actor: Option<&str>) -> Option<Value> {
     let id = msg.get("id")?.clone(); // notifications have no response
     let params = &msg["params"];
     Some(match msg["method"].as_str().unwrap_or("") {
@@ -40,21 +40,30 @@ fn handle(msg: Value, repo: &Path) -> Option<Value> {
             response(id,json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"fdera","version":"0.1.0"}}))
         }
         "ping" => response(id,json!({})),
-        "tools/list" => response(id,json!({"tools":tools()})),
+        "tools/list" => response(id,json!({"tools":actor.map(handoffs::tools).unwrap_or_else(tools)})),
         "tools/call" => {
-            let result = call(params["name"].as_str().unwrap_or(""), &params["arguments"], repo);
+            let name = params["name"].as_str().unwrap_or("");
+            let empty = json!({});
+            let args = params.get("arguments").unwrap_or(&empty);
+            let result = match actor {
+                Some(provider) => handoffs::call(provider,repo,name,args),
+                None => call(name,args,repo),
+            };
             let content = match result { Ok(v) => json!({"content":[{"type":"text","text":v.to_string()}],"isError":false}), Err(e) => json!({"content":[{"type":"text","text":e.to_string()}],"isError":true}) };
             response(id,content)
         }
         _ => error(id,-32601,"Method not found"),
     })
 }
-pub fn serve(repo: &Path) -> Result<()> {
+pub fn serve(repo: &Path, actor: Option<&str>) -> Result<()> {
+    if let Some(provider) = actor {
+        anyhow::ensure!(handoffs::PROVIDERS.contains(&provider), "Unknown provider");
+    }
     let repo = fdera_core::repo_root(repo)?;
     let stdin = io::stdin(); let mut stdout = io::stdout().lock();
     for line in stdin.lock().lines() {
         let line = line?;
-        let reply = match serde_json::from_str::<Value>(&line) { Ok(v) => handle(v, &repo), Err(_) => Some(error(Value::Null,-32700,"Parse error")) };
+        let reply = match serde_json::from_str::<Value>(&line) { Ok(v) => handle(v, &repo, actor), Err(_) => Some(error(Value::Null,-32700,"Parse error")) };
         if let Some(reply) = reply { writeln!(stdout,"{reply}")?; stdout.flush()?; }
     }
     Ok(())
@@ -67,5 +76,5 @@ mod tests {
         assert_eq!(names.len(),4);
         assert!(!names.iter().any(|v| matches!(v["name"].as_str(),Some("stop_process" | "run_request" | "approve"))));
     }
-    #[test] fn notifications_do_not_reply() { assert!(handle(json!({"jsonrpc":"2.0","method":"notifications/initialized"}),Path::new(".")).is_none()); }
+    #[test] fn notifications_do_not_reply() { assert!(handle(json!({"jsonrpc":"2.0","method":"notifications/initialized"}),Path::new("."),None).is_none()); }
 }

@@ -6,14 +6,24 @@ use std::path::Path;
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
+        Some("projects") => {
+            let paths = args.collect::<Vec<_>>();
+            if paths.is_empty() { bail!("Usage: fdera projects <repo> [repo ...]"); }
+            println!("{}", serde_json::to_string_pretty(&fdera_core::projects::inventory(&paths))?);
+        }
         Some("status") => {
             let repo = args.next();
             println!("{}", serde_json::to_string_pretty(&discovery::snapshot(repo.as_deref().map(Path::new)))?);
         }
-        Some("mcp") => { let repo = args.next().context("Usage: fdera mcp <repo-path>")?; mcp::serve(Path::new(&repo))?; }
+        Some("mcp") => { let repo = args.next().context("Usage: fdera mcp <repo-path>")?; mcp::serve(Path::new(&repo), None)?; }
+        Some("handoffs") => {
+            let actor = args.next().context("Missing provider")?;
+            let repo = args.next().context("Missing repository")?;
+            mcp::serve(Path::new(&repo), Some(&actor))?;
+        }
         Some("requests") => println!("{}", serde_json::to_string_pretty(&queue::list()?)?),
         Some("run-request") => queue::run_approved(args.next().context("Missing request ID")?.parse()?)?,
-        Some("help") | Some("--help") | None => println!("Fdera\n  status [repo-path]\n  mcp <repo-path>\n  requests\n  run-request <approved-id>"),
+        Some("help") | Some("--help") | None => println!("Fdera\n  projects <repo> [repo ...]\n  status [repo-path]\n  mcp <repo-path>\n  handoffs <provider> <repo-path>\n  requests\n  run-request <approved-id>"),
         _ => bail!("Unknown command; run fdera --help"),
     }
     Ok(())

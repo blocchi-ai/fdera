@@ -44,7 +44,7 @@ npm install
 npm run tauri -- dev
 ```
 
-The dashboard starts with machine-wide discovery. Enter a local Git repository path to connect GitHub and Git views. Missing optional tools or failed observations are reported; an empty result is not proof of an idle system. The desktop polls every 15 seconds (long scans do not overlap). Branch remote references are cached, not fetched automatically. The GitHub views use your existing CLI identity; no credentials are stored by Fdera.
+The dashboard starts with machine-wide discovery. Add local repositories or linked checkout paths with Add project. Worktrees groups all saved paths by shared Git directory and shows local changes, locks and detached checkouts. The selected project drives GitHub checks and PRs. Forget project removes only the saved path. The CLI accepts multiple paths with `fdera projects <repo> [repo ...]`. Missing optional tools or failed observations are reported; an empty result is not proof of an idle system. The desktop polls every 15 seconds (long scans do not overlap). Branch remote references are cached, not fetched automatically. The GitHub views use your existing CLI identity; no credentials are stored by Fdera.
 
 On macOS, use `./target/debug/fdera` instead of the Windows executable, and install Xcode command line tools. The build is not yet certified for macOS.
 
@@ -96,3 +96,25 @@ docs                    Architecture, roadmap and security model
 ```
 
 See [architecture](docs/architecture.md), [roadmap](docs/roadmap.md), [security](SECURITY.md), and [contributing](CONTRIBUTING.md). MIT licensed.
+
+### Shared MCP inbox
+
+Build with `cargo build -p fdera-cli`. Register the absolute path to the resulting
+`fdera.exe` as the stdio command. Example arguments for Claude on Windows
+
+```text
+handoffs
+claude
+C:\LocalProjects\fdera\source
+```
+
+Choose the client label from `chatgpt`, `antigravity`, `claude`, or `codex`. These are
+self-declared routing labels on a trusted local account. Each client needs local stdio
+MCP support or a compatible bridge. The process does not steer existing sessions.
+
+Call `propose_handoff` with target, title and body. Review it under Human actions
+in Fdera. After approval the recipient polls `list_handoffs`, claims with
+`acknowledge_handoff` (id), then calls `return_result` (id, result). The sender
+polls the same list for results. Tasks and results are plaintext in Fdera's SQLite
+database. Treat them as untrusted. Keep provider permissions enabled.
+With Node 24 for the test harness only, run `node --test scripts/handoffs.test.mjs` from the repository root for an isolated test.

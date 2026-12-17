@@ -13,10 +13,16 @@ pub struct Request {
     pub body: String,
     pub state: String,
     pub created_at: String,
+    pub sender: Option<String>,
+    pub result: Option<String>,
 }
 
-fn db() -> Result<Connection> {
-    let dir = dirs::data_local_dir().context("No local data directory")?.join("Fdera");
+pub(crate) fn db() -> Result<Connection> {
+    let dir = if let Some(dir) = std::env::var_os("FDERA_DATA_DIR") {
+        PathBuf::from(dir)
+    } else {
+        dirs::data_local_dir().context("No local data directory")?.join("Fdera")
+    };
     std::fs::create_dir_all(&dir)?;
     let conn = Connection::open(dir.join("state.sqlite3"))?;
     conn.busy_timeout(Duration::from_secs(5))?;
@@ -25,6 +31,9 @@ fn db() -> Result<Connection> {
           id INTEGER PRIMARY KEY, kind TEXT NOT NULL, target TEXT, repo TEXT NOT NULL,
           title TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
           created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS handoffs (
+          id INTEGER PRIMARY KEY REFERENCES requests(id), sender TEXT NOT NULL, result TEXT
         );")?;
     Ok(conn)
 }
@@ -40,8 +49,12 @@ pub fn enqueue(kind: &str, target: Option<&str>, repo: &Path, title: &str, body:
 
 pub fn list() -> Result<Vec<Request>> {
     let conn = db()?;
-    let mut stmt = conn.prepare("SELECT id,kind,target,repo,title,body,state,created_at FROM requests ORDER BY id DESC LIMIT 200")?;
-    let rows = stmt.query_map([], |r| Ok(Request { id:r.get(0)?,kind:r.get(1)?,target:r.get(2)?,repo:r.get(3)?,title:r.get(4)?,body:r.get(5)?,state:r.get(6)?,created_at:r.get(7)? }))?;
+    let mut stmt = conn.prepare("SELECT id,kind,target,repo,title,body,state,created_at,sender,result
+        FROM requests LEFT JOIN handoffs USING(id) ORDER BY id DESC LIMIT 200")?;
+    let rows = stmt.query_map([], |r| Ok(Request {
+        id:r.get(0)?,kind:r.get(1)?,target:r.get(2)?,repo:r.get(3)?,title:r.get(4)?,
+        body:r.get(5)?,state:r.get(6)?,created_at:r.get(7)?,sender:r.get(8)?,result:r.get(9)?
+    }))?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 

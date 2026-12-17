@@ -22,7 +22,13 @@ async fn requests() -> Result<Vec<queue::Request>,String> {
 async fn decide_request(id:i64, approve:bool) -> Result<(),String> {
     tauri::async_runtime::spawn_blocking(move || queue::decide(id,approve)).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())
 }
+#[tauri::command]
+async fn projects(paths: Vec<String>) -> Result<fdera_core::projects::Inventory, String> {
+    tauri::async_runtime::spawn_blocking(move || fdera_core::projects::inventory(&paths))
+        .await.map_err(|e| e.to_string())
+}
+
 fn main() {
-    tauri::Builder::default().invoke_handler(tauri::generate_handler![snapshot,stop_process,stop_container,requests,decide_request])
+    tauri::Builder::default().invoke_handler(tauri::generate_handler![projects,snapshot,stop_process,stop_container,requests,decide_request])
         .run(tauri::generate_context!()).expect("Fdera failed to launch");
 }

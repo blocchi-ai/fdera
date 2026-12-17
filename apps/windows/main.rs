@@ -1,0 +1,747 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("Use fdera-desktop on this platform.");
+}
+
+#[cfg(windows)]
+fn main() {
+    dashboard::run();
+}
+
+#[cfg(windows)]
+mod dashboard {
+    use fdera_core::{projects, queue};
+    use std::{
+        cell::RefCell,
+        ptr::{null, null_mut},
+        sync::Mutex,
+    };
+    use windows_sys::Win32::{
+        Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW,
+        UI::WindowsAndMessaging::*,
+    };
+
+    const BG: u32 = 0x171310;
+    const SIDE: u32 = 0x211d19;
+    const PANEL: u32 = 0x29241f;
+    const WHITE: u32 = 0xfaf7f4;
+    const DIM: u32 = 0xb8a99d;
+    const MINT: u32 = 0xc3e66b;
+    const GOLD: u32 = 0x75bafa;
+    const LILAC: u32 = 0xffbba9;
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+    fn settings() -> std::path::PathBuf {
+        std::env::current_exe()
+            .unwrap()
+            .with_file_name("projects.json")
+    }
+    fn saved() -> Vec<String> {
+        std::fs::read(settings())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_else(|| std::env::args().skip(1).collect())
+    }
+    #[derive(Clone)]
+    enum Action {
+        Select(Option<String>),
+        Refresh,
+        Filter(bool),
+        Inbox,
+        Review(i64),
+        Edit,
+        Save,
+        Cancel,
+        Scroll(i32),
+        Details(String),
+    }
+    #[derive(Default)]
+    struct State {
+        data: projects::Inventory,
+        requests: Vec<queue::Request>,
+        selected: Option<String>,
+        dirty: bool,
+        inbox: bool,
+        editing: bool,
+        busy: bool,
+        scroll: i32,
+        limit: i32,
+        buttons: Vec<(RECT, Action)>,
+    }
+    thread_local! {static STATE:RefCell<State>=RefCell::new(State::default());}
+    static READY: Mutex<Option<(projects::Inventory, Vec<queue::Request>)>> = Mutex::new(None);
+    unsafe fn refresh(hwnd: HWND) {
+        if STATE.with(|state| std::mem::replace(&mut state.borrow_mut().busy, true)) {
+            return;
+        }
+        InvalidateRect(hwnd, null(), 0);
+        let address = hwnd as usize;
+        std::thread::spawn(move || {
+            let mut data = projects::inventory(&saved());
+            let rows = queue::list().unwrap_or_else(|e| {
+                data.errors.push(format!("Inbox: {e}"));
+                vec![]
+            });
+            *READY.lock().unwrap() = Some((data, rows));
+            PostMessageW(address as HWND, WM_APP, 0, 0);
+        });
+    }
+    struct Canvas {
+        dc: HDC,
+    }
+    impl Canvas {
+        unsafe fn rect(&self, x: i32, y: i32, w: i32, h: i32, color: u32, r: i32) {
+            let brush = CreateSolidBrush(color);
+            let old = SelectObject(self.dc, brush);
+            RoundRect(self.dc, x, y, x + w + 1, y + h + 1, r, r);
+            SelectObject(self.dc, old);
+            DeleteObject(brush);
+        }
+        unsafe fn text(&self, x: i32, y: i32, w: i32, size: i32, color: u32, bold: bool, s: &str) {
+            let font = CreateFontW(
+                -size,
+                0,
+                0,
+                0,
+                if bold { 600 } else { 400 },
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                wide("Segoe UI").as_ptr(),
+            );
+            let old = SelectObject(self.dc, font);
+            SetTextColor(self.dc, color);
+            let mut bounds = RECT {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + size + 10,
+            };
+            DrawTextW(
+                self.dc,
+                wide(s).as_ptr(),
+                -1,
+                &mut bounds,
+                DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+            SelectObject(self.dc, old);
+            DeleteObject(font);
+        }
+    }
+    fn hit(state: &mut State, x: i32, y: i32, w: i32, h: i32, action: Action) {
+        state.buttons.push((
+            RECT {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            },
+            action,
+        ));
+    }
+    unsafe fn paint(hwnd: HWND, state: &mut State) {
+        let mut ps = PAINTSTRUCT::default();
+        let screen = BeginPaint(hwnd, &mut ps);
+        let mut bounds = RECT::default();
+        GetClientRect(hwnd, &mut bounds);
+        let (width, height) = (bounds.right, bounds.bottom);
+        let dc = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, width, height);
+        let old = SelectObject(dc, bitmap);
+        SelectObject(dc, GetStockObject(NULL_PEN));
+        SetBkMode(dc, TRANSPARENT as i32);
+        let c = Canvas { dc };
+        c.rect(0, 0, width, height, BG, 0);
+        c.rect(0, 0, 222, height, SIDE, 0);
+        c.rect(24, 28, 34, 34, MINT, 14);
+        c.text(34, 30, 24, 23, BG, true, "F");
+        c.text(70, 27, 140, 25, WHITE, true, "Fdera");
+        state.buttons.clear();
+        let pending = state
+            .requests
+            .iter()
+            .filter(|r| r.state == "pending")
+            .count();
+        for (i, (label, active, action)) in [
+            (
+                "All worktrees".to_owned(),
+                !state.inbox && state.selected.is_none(),
+                Action::Select(None),
+            ),
+            (
+                format!("Inbox     {pending} pending"),
+                state.inbox,
+                Action::Inbox,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = 98 + i as i32 * 47;
+            if active {
+                c.rect(14, y, 194, 40, 0x3b3626, 16);
+            }
+            c.text(
+                30,
+                y + 9,
+                166,
+                15,
+                if active { MINT } else { WHITE },
+                true,
+                &label,
+            );
+            hit(state, 14, y, 194, 40, action);
+        }
+        c.text(28, 219, 160, 12, DIM, true, "PROJECTS");
+        for (i, p) in state.data.projects.iter().enumerate() {
+            let y = 250 + i as i32 * 43;
+            if y > height - 115 {
+                break;
+            }
+            let active = !state.inbox && state.selected.as_ref() == Some(&p.path);
+            if active {
+                c.rect(14, y, 194, 38, 0x3b3626, 14);
+            }
+            c.rect(29, y + 16, 8, 8, [MINT, LILAC, GOLD][i % 3], 8);
+            c.text(
+                49,
+                y + 8,
+                122,
+                15,
+                WHITE,
+                active,
+                p.path.rsplit(['/', '\\']).next().unwrap_or(""),
+            );
+            c.text(175, y + 9, 37, 14, DIM, false, &p.trees.len().to_string());
+            state.buttons.push((
+                RECT {
+                    left: 14,
+                    top: y,
+                    right: 208,
+                    bottom: y + 38,
+                },
+                Action::Select(Some(p.path.clone())),
+            ));
+        }
+        c.text(28, height - 54, 175, 15, MINT, true, "+   Edit projects");
+        hit(state, 16, height - 65, 190, 42, Action::Edit);
+        let x = 254;
+        let w = width - x - 32;
+        c.text(x, 25, w - 150, 12, DIM, true, "LOCAL WORKSPACE");
+        let title = if state.editing {
+            "Edit projects"
+        } else if state.inbox {
+            "Inbox"
+        } else {
+            state
+                .selected
+                .as_deref()
+                .and_then(|s| s.rsplit('/').next())
+                .unwrap_or("Worktrees")
+        };
+        c.text(x, 46, w - 140, 31, WHITE, true, title);
+        if state.editing {
+            c.text(
+            x,
+            108,
+            w,
+            16,
+            DIM,
+            false,
+            "One full repository path per line. Removing a path only removes it from this list.",
+        );
+            c.rect(x, height - 74, 138, 40, MINT, 14);
+            c.text(x + 17, height - 65, 120, 15, BG, true, "Save projects");
+            hit(state, x, height - 74, 138, 40, Action::Save);
+            c.text(x + 164, height - 65, 100, 15, WHITE, true, "Cancel");
+            hit(state, x + 150, height - 74, 110, 40, Action::Cancel);
+        } else {
+            c.rect(width - 155, 38, 123, 40, MINT, 16);
+            c.text(
+                width - 133,
+                47,
+                98,
+                15,
+                BG,
+                true,
+                if state.busy {
+                    "Scanning…"
+                } else {
+                    "↻   Refresh"
+                },
+            );
+            hit(state, width - 155, 38, 123, 40, Action::Refresh);
+            let projects: Vec<_> = state
+                .data
+                .projects
+                .iter()
+                .filter(|p| state.selected.as_ref().is_none_or(|s| *s == p.path))
+                .collect();
+            let count = projects.iter().map(|p| p.trees.len()).sum::<usize>();
+            let modified = projects
+                .iter()
+                .flat_map(|p| &p.trees)
+                .filter(|t| t["status"] == "Modified")
+                .count();
+            let behind = projects
+                .iter()
+                .flat_map(|p| &p.trees)
+                .filter(|t| t["behind"].as_u64().unwrap_or(0) > 0)
+                .count();
+            let card = (w - 28) / 3;
+            for (i, (label, n, color)) in [
+                ("Worktrees", count, MINT),
+                ("Modified", modified, GOLD),
+                ("Behind upstream", behind, LILAC),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let left = x + (card + 14) * i as i32;
+                c.rect(left, 105, card, 88, PANEL, 22);
+                c.text(left + 18, 117, card - 32, 14, DIM, true, label);
+                c.text(left + 18, 139, card - 32, 30, color, true, &n.to_string());
+                c.rect(left + card - 28, 123, 9, 9, color, 9);
+            }
+            if !state.inbox {
+                for (i, label) in ["All", "Modified"].iter().enumerate() {
+                    let left = x + i as i32 * 62;
+                    let active = state.dirty == (i == 1);
+                    c.text(
+                        left,
+                        217,
+                        95,
+                        15,
+                        if active { MINT } else { DIM },
+                        true,
+                        label,
+                    );
+                    if active {
+                        c.rect(left, 245, if i == 0 { 28 } else { 65 }, 3, MINT, 3);
+                    }
+                    state.buttons.push((
+                        RECT {
+                            left,
+                            top: 206,
+                            right: left + if i == 0 { 55 } else { 95 },
+                            bottom: 248,
+                        },
+                        Action::Filter(i == 1),
+                    ));
+                }
+            } else {
+                c.text(x, 217, w, 16, WHITE, true, "Requests and handoffs");
+            }
+            let top = 260;
+            let row = 64;
+            let visible = ((height - top - 57) / row).max(1);
+            let mut entries = Vec::new();
+            for error in &state.data.errors {
+                entries.push((
+                    error.clone(),
+                    "Scan issue".into(),
+                    String::new(),
+                    "Error".into(),
+                    GOLD,
+                    Action::Details(error.clone()),
+                ));
+            }
+            if state.inbox {
+                for r in &state.requests {
+                    entries.push((
+                        r.title.clone(),
+                        format!(
+                            "{} → {}",
+                            r.sender.as_deref().unwrap_or(&r.kind),
+                            r.target.as_deref().unwrap_or("Human")
+                        ),
+                        format!("#{}", r.id),
+                        r.state.clone(),
+                        LILAC,
+                        Action::Review(r.id),
+                    ));
+                }
+            } else {
+                for project in projects {
+                    for tree in &project.trees {
+                        if state.dirty && tree["status"] != "Modified" {
+                            continue;
+                        }
+                        let path = tree["worktree"].as_str().unwrap_or("");
+                        let branch = tree["branch"]
+                            .as_str()
+                            .unwrap_or("Detached")
+                            .trim_start_matches("refs/heads/");
+                        let status = if tree.get("prunable").is_some() {
+                            "Prunable"
+                        } else {
+                            tree["status"].as_str().unwrap_or("Unavailable")
+                        };
+                        let badge = if status == "Modified" {
+                            format!("Modified  {}", tree["changes"])
+                        } else {
+                            status.into()
+                        };
+                        let tracking = match (tree["ahead"].as_u64(), tree["behind"].as_u64()) {
+                            (Some(a), Some(b)) => format!("↑ {a}    ↓ {b}"),
+                            _ => "—".into(),
+                        };
+                        let sha = tree["HEAD"].as_str().unwrap_or("");
+                        let label = format!(
+                            "{}{}",
+                            branch,
+                            if tree.get("locked").is_some() {
+                                "  ·  Locked"
+                            } else {
+                                ""
+                            }
+                        );
+                        let detail = format!(
+                            "{label}
+{path}
+
+{sha}
+{}
+{tracking}   {badge}",
+                            tree["upstream"].as_str().unwrap_or("No upstream")
+                        );
+                        entries.push((
+                            label,
+                            path.into(),
+                            tracking,
+                            badge,
+                            if status == "Clean" { MINT } else { GOLD },
+                            Action::Details(detail),
+                        ));
+                    }
+                }
+            }
+            state.limit = (entries.len() as i32 - visible).max(0);
+            state.scroll = state.scroll.clamp(0, state.limit);
+            if entries.is_empty() {
+                c.text(
+                    x,
+                    top + 15,
+                    w,
+                    17,
+                    DIM,
+                    false,
+                    if state.busy {
+                        "Reading repositories…"
+                    } else if state.inbox {
+                        "Your inbox is empty."
+                    } else if state.dirty {
+                        "No modified worktrees."
+                    } else {
+                        "Add a repository using Edit projects."
+                    },
+                );
+            }
+            let total = entries.len();
+            for (i, (name, path, sync, status, color, action)) in entries
+                .into_iter()
+                .skip(state.scroll as usize)
+                .take(visible as usize)
+                .enumerate()
+            {
+                let y = top + i as i32 * row;
+                c.rect(x, y, w, row - 1, SIDE, 0);
+                c.rect(x + 1, y + 17, 3, 29, color, 4);
+                c.text(x + 18, y + 8, w - 265, 16, WHITE, true, &name);
+                c.text(x + 18, y + 32, w - 230, 13, DIM, false, &path);
+                c.text(x + w - 226, y + 20, 95, 15, DIM, false, &sync);
+                c.rect(x + w - 125, y + 16, 111, 30, PANEL, 24);
+                c.text(x + w - 112, y + 21, 96, 14, color, true, &status);
+                hit(state, x, y, w, row, action);
+            }
+            c.text(
+                x,
+                height - 39,
+                w - 200,
+                14,
+                DIM,
+                false,
+                &format!(
+                    "{}–{} of {}",
+                    if total == 0 { 0 } else { state.scroll + 1 },
+                    (state.scroll + visible).min(total as i32),
+                    total
+                ),
+            );
+            for (offset, label, step) in [(175, "Previous", -visible), (80, "Next", visible)] {
+                c.text(width - offset, height - 40, 85, 14, WHITE, true, label);
+                hit(
+                    state,
+                    width - offset,
+                    height - 50,
+                    80,
+                    40,
+                    Action::Scroll(step),
+                );
+            }
+        }
+        BitBlt(screen, 0, 0, width, height, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, old);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        EndPaint(hwnd, &ps);
+    }
+    unsafe fn perform(hwnd: HWND, action: Action) {
+        let editor = GetDlgItem(hwnd, 1);
+        match action {
+            Action::Refresh => refresh(hwnd),
+            Action::Details(detail) => {
+                MessageBoxW(hwnd, wide(&detail).as_ptr(), wide("Fdera").as_ptr(), MB_OK);
+            }
+            Action::Review(id) => {
+                let question = STATE.with(|cell| {
+                    let state = cell.borrow();
+                    state.requests.iter().find(|r| r.id == id).map(|r| {
+                        (
+                            r.state == "pending",
+                            format!(
+                                "{}   →   {}\n{}\n{}\n\n{}\n\n{}",
+                                r.sender.as_deref().unwrap_or(&r.kind),
+                                r.target.as_deref().unwrap_or("Human"),
+                                r.repo,
+                                r.title,
+                                r.body,
+                                r.result.as_deref().unwrap_or("")
+                            ),
+                        )
+                    })
+                });
+                if let Some((pending, mut message)) = question {
+                    if pending {
+                        message.push_str(
+                            "\nApprove this request? No rejects it. Cancel leaves it pending.",
+                        );
+                    }
+                    let choice = MessageBoxW(
+                        hwnd,
+                        wide(&message).as_ptr(),
+                        wide("Fdera  ·  Inbox").as_ptr(),
+                        if pending {
+                            MB_YESNOCANCEL | MB_DEFBUTTON3
+                        } else {
+                            MB_OK
+                        },
+                    );
+                    if pending && (choice == IDYES || choice == IDNO) {
+                        if let Err(e) = queue::decide(id, choice == IDYES) {
+                            MessageBoxW(
+                                hwnd,
+                                wide(&e.to_string()).as_ptr(),
+                                wide("Fdera").as_ptr(),
+                                MB_OK,
+                            );
+                        }
+                        refresh(hwnd);
+                    }
+                }
+            }
+            Action::Edit => {
+                if STATE.with(|s| s.borrow().busy) {
+                    return;
+                }
+                STATE.with(|s| s.borrow_mut().editing = true);
+                SetWindowTextW(editor, wide(&saved().join("\r\n")).as_ptr());
+                ShowWindow(editor, SW_SHOW);
+            }
+            Action::Save | Action::Cancel => {
+                if matches!(action, Action::Save) {
+                    let mut buf = vec![0u16; GetWindowTextLengthW(editor) as usize + 1];
+                    let len = GetWindowTextW(editor, buf.as_mut_ptr(), buf.len() as i32);
+                    let input = String::from_utf16_lossy(&buf[..len as usize]);
+                    let paths: Vec<_> = input
+                        .lines()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if paths.iter().any(|p| !std::path::Path::new(p).is_absolute()) {
+                        MessageBoxW(
+                            hwnd,
+                            wide("Use one absolute path per line.").as_ptr(),
+                            wide("Fdera").as_ptr(),
+                            MB_OK,
+                        );
+                        return;
+                    }
+                    let tmp = settings().with_extension(format!("{}.tmp", std::process::id()));
+                    if let Err(e) = std::fs::write(&tmp, serde_json::to_vec(&paths).unwrap())
+                        .and_then(|_| std::fs::rename(tmp, settings()))
+                    {
+                        MessageBoxW(
+                            hwnd,
+                            wide(&e.to_string()).as_ptr(),
+                            wide("Save failed").as_ptr(),
+                            MB_OK,
+                        );
+                        return;
+                    }
+                    refresh(hwnd);
+                }
+                ShowWindow(editor, SW_HIDE);
+                STATE.with(|s| s.borrow_mut().editing = false);
+            }
+            other => STATE.with(|cell| {
+                let mut s = cell.borrow_mut();
+                match other {
+                    Action::Scroll(delta) => {
+                        s.scroll = (s.scroll + delta).clamp(0, s.limit);
+                        return;
+                    }
+                    Action::Select(path) => {
+                        s.selected = path;
+                        s.inbox = false;
+                        s.dirty = false;
+                    }
+                    Action::Filter(dirty) => s.dirty = dirty,
+                    Action::Inbox => {
+                        s.inbox = true;
+                        s.selected = None;
+                    }
+                    _ => (),
+                }
+                s.scroll = 0;
+            }),
+        }
+        InvalidateRect(hwnd, null(), 0);
+    }
+    unsafe extern "system" fn handle(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
+        match msg {
+            WM_CREATE => {
+                let editor = CreateWindowExW(
+                    0,
+                    wide("EDIT").as_ptr(),
+                    null(),
+                    WS_CHILD
+                        | WS_BORDER
+                        | WS_VSCROLL
+                        | ES_MULTILINE as u32
+                        | ES_WANTRETURN as u32
+                        | ES_AUTOVSCROLL as u32,
+                    254,
+                    150,
+                    650,
+                    300,
+                    hwnd,
+                    1 as _,
+                    null_mut(),
+                    null(),
+                );
+                SendMessageW(
+                    editor,
+                    WM_SETFONT,
+                    GetStockObject(DEFAULT_GUI_FONT) as usize,
+                    1,
+                );
+                refresh(hwnd);
+            }
+            WM_APP => {
+                if let Some((data, requests)) = READY.lock().unwrap().take() {
+                    STATE.with(|cell| {
+                        let mut s = cell.borrow_mut();
+                        if !data
+                            .projects
+                            .iter()
+                            .any(|p| Some(&p.path) == s.selected.as_ref())
+                        {
+                            s.selected = None;
+                        }
+                        s.data = data;
+                        s.requests = requests;
+                        s.busy = false;
+                    });
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            WM_GETMINMAXINFO => {
+                (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 880, y: 570 };
+            }
+            WM_SIZE => {
+                let width = (l & 65535) as i32;
+                let height = ((l >> 16) & 65535) as i32;
+                if width > 0 {
+                    MoveWindow(GetDlgItem(hwnd, 1), 254, 150, width - 286, height - 245, 1);
+                }
+                InvalidateRect(hwnd, null(), 0);
+            }
+            WM_ERASEBKGND => return 1,
+            WM_PAINT => STATE.with(|cell| paint(hwnd, &mut cell.borrow_mut())),
+            WM_MOUSEWHEEL => perform(
+                hwnd,
+                Action::Scroll(if (w >> 16) as i16 > 0 { -3 } else { 3 }),
+            ),
+            WM_LBUTTONUP => {
+                let point = POINT {
+                    x: (l & 65535) as i32,
+                    y: ((l >> 16) & 65535) as i32,
+                };
+                let action = STATE.with(|cell| {
+                    let s = cell.borrow();
+                    s.buttons
+                        .iter()
+                        .rev()
+                        .find(|(r, a)| {
+                            (!s.editing || matches!(a, Action::Save | Action::Cancel))
+                                && PtInRect(r, point) != 0
+                        })
+                        .map(|(_, a)| a.clone())
+                });
+                if let Some(a) = action {
+                    perform(hwnd, a)
+                }
+            }
+            WM_DESTROY => PostQuitMessage(0),
+            _ => return DefWindowProcW(hwnd, msg, w, l),
+        }
+        0
+    }
+    pub fn run() {
+        unsafe {
+            let class = wide("FderaDashboard");
+            let instance = GetModuleHandleW(null());
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(handle),
+                hInstance: instance,
+                hIcon: LoadIconW(instance, 1 as *const u16),
+                lpszClassName: class.as_ptr(),
+                hbrBackground: (COLOR_BTNFACE + 1) as _,
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&wc), 0);
+            let window = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                wide("Fdera  |  Workspace").as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                1160,
+                810,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            assert!(!window.is_null());
+            ShowWindow(window, SW_RESTORE);
+            SetForegroundWindow(window);
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}

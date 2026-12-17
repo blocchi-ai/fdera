@@ -1,3 +1,5 @@
+pub mod projects;
+pub mod handoffs;
 pub mod discovery;
 pub mod queue;
 
@@ -15,6 +17,12 @@ pub fn command(name: &str) -> Command {
 
 pub fn capture(name: &str, args: &[&str], cwd: Option<&Path>) -> Result<String> {
     let mut cmd = command(name);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(path) = cwd { cmd.current_dir(path); }
     let mut child = cmd.spawn().with_context(|| format!("Cannot start {name}"))?;

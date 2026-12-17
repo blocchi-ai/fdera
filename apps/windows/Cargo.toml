@@ -1,0 +1,21 @@
+[package]
+name = "fdera-dashboard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fdera-dashboard"
+path = "main.rs"
+
+[target.'cfg(windows)'.dependencies]
+fdera-core = { path = "../../crates/fdera-core" }
+serde_json.workspace = true
+windows-sys = { version = "0.61", features = [
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader"
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+tauri-winres = "0.3"

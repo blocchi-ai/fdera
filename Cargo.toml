@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/fdera-core", "crates/fdera-cli", "apps/desktop/src-tauri"]
+members = ["crates/fdera-core", "crates/fdera-cli", "apps/desktop/src-tauri", "apps/windows"]
 default-members = ["crates/fdera-core", "crates/fdera-cli"]
 
 [workspace.package]

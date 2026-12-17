@@ -25,6 +25,9 @@ fn clean_name(value: &str) -> String {
 }
 fn classify(name: &str, args: &[String]) -> Option<(String, Option<String>)> {
     let name = clean_name(name);
+    if matches!(name.as_str(), "chatgpt" | "antigravity") {
+        return Some(("agent".into(), Some(name)));
+    }
     for provider in ["claude", "codex", "gemini", "opencode", "aider"] {
         let shim = name == "node" && args.iter().skip(1).take(2).any(|a| {
             let a = a.replace('\\', "/").to_ascii_lowercase();
@@ -55,9 +58,10 @@ fn scan(sys: &System) -> Vec<Process> {
         let name = p.name().to_string_lossy().into_owned();
         let args = p.cmd().iter().map(|v| v.to_string_lossy().into_owned()).collect::<Vec<_>>();
         if let Some((kind, provider)) = classify(&name, &args) {
+            let observe_only = matches!(provider.as_deref(), Some("chatgpt" | "antigravity"));
             out.push(Process { pid: pid.as_u32(), parent: p.parent().map(|id| id.as_u32()), started: p.start_time(), name, kind, provider,
                 cwd: p.cwd().map(|v| v.to_string_lossy().into_owned()), cpu: p.cpu_usage(), memory_bytes: p.memory(),
-                stoppable: !protected.contains(pid) && p.start_time() > 0 });
+                stoppable: !observe_only && !protected.contains(pid) && p.start_time() > 0 });
         }
     }
     out.sort_by_key(|p| (p.kind != "agent", p.pid));
@@ -169,6 +173,19 @@ pub fn snapshot(path: Option<&Path>) -> Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_process_names_are_exact() {
+        for (name, expected) in [
+            ("ChatGPT.exe", "chatgpt"),
+            ("Antigravity.exe", "antigravity"),
+            ("Claude.exe", "claude"),
+            ("Codex.exe", "codex"),
+        ] {
+            assert_eq!(classify(name, &[]), Some(("agent".into(), Some(expected.into()))));
+        }
+        assert!(classify("AntigravityUpdater.exe", &[]).is_none());
+        assert_eq!(classify("node", &["node".into(), "chatgpt.js".into()]), Some(("runner".into(), None)));
+    }
     #[test] fn agent_discovery_is_conservative() {
         assert_eq!(classify("claude.exe", &[]).unwrap().1.as_deref(), Some("claude"));
         assert_eq!(classify("node", &["node".into(), "C:\\tools\\codex.js".into()]).unwrap().1.as_deref(), Some("codex"));
