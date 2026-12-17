@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "protected_branches": [
+    "main",
+    "staging"
+  ],
+  "protected_worktree_names": [
+    "certification"
+  ],
+  "deployments": []
+}
