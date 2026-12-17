@@ -33,7 +33,7 @@ pub struct Board {
     pub items: Vec<Item>,
     pub errors: Vec<String>,
 }
-fn schema(c: &Connection) -> Result<()> {
+pub(crate) fn schema(c: &Connection) -> Result<()> {
     c.execute_batch("PRAGMA foreign_keys=ON;
         CREATE TABLE IF NOT EXISTS wb_projects(
             id INTEGER PRIMARY KEY, common_dir TEXT NOT NULL UNIQUE, path TEXT NOT NULL);
@@ -62,7 +62,7 @@ fn path_key(p: &Path) -> String {
     #[cfg(not(windows))]
     { raw.into_owned() }
 }
-fn common_dir(path: &Path) -> Result<String> {
+pub(crate) fn common_dir(path: &Path) -> Result<String> {
     let p = capture("git", &["rev-parse","--path-format=absolute","--git-common-dir"], Some(path))?;
     Ok(path_key(&PathBuf::from(p.trim_end()).canonicalize()?))
 }
