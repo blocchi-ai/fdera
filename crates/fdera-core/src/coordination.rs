@@ -1,0 +1,244 @@
+//! Cooperative session coordination. Identity is declared by trusted local clients;
+//! this is not a permission bridge or proof of control over a provider's native thread.
+use crate::{handoffs, queue, workboard};
+use anyhow::{ensure, Context, Result};
+use rusqlite::{params, Connection, TransactionBehavior};
+use serde_json::{json, Value};
+use std::path::Path;
+
+pub fn schema(c: &Connection) -> Result<()> {
+    workboard::schema(c)?;
+    c.execute_batch("CREATE TABLE IF NOT EXISTS wb_sessions (
+        id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES wb_projects(id),
+        provider TEXT NOT NULL, session_key TEXT NOT NULL, label TEXT NOT NULL,
+        last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(project_id,provider,session_key));
+      CREATE TABLE IF NOT EXISTS wb_assignments (
+        id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL REFERENCES wb_items(id),
+        session_id INTEGER NOT NULL REFERENCES wb_sessions(id),
+        role TEXT NOT NULL CHECK(role IN ('implementer','reviewer','tester')),
+        state TEXT NOT NULL CHECK(state IN ('active','waiting','blocked','completed')),
+        summary TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(item_id,session_id,role));
+      CREATE TABLE IF NOT EXISTS wb_activity (
+        id INTEGER PRIMARY KEY, assignment_id INTEGER NOT NULL REFERENCES wb_assignments(id),
+        event_key TEXT NOT NULL, state TEXT NOT NULL, summary TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(assignment_id,event_key));
+      CREATE TABLE IF NOT EXISTS wb_questions (
+        request_id INTEGER PRIMARY KEY REFERENCES requests(id),
+        session_id INTEGER NOT NULL REFERENCES wb_sessions(id),
+        question_key TEXT NOT NULL, answer TEXT, acknowledged_at TEXT,
+        UNIQUE(session_id,question_key));
+      CREATE TABLE IF NOT EXISTS wb_leases (
+        scope TEXT NOT NULL, resource TEXT NOT NULL,
+        session_id INTEGER NOT NULL REFERENCES wb_sessions(id),
+        expires_at INTEGER NOT NULL, fence INTEGER NOT NULL,
+        PRIMARY KEY(scope,resource));
+    ")?;
+    Ok(())
+}
+fn valid(s: &str, max: usize) -> bool {
+    !s.trim().is_empty() && s.chars().count()<=max && !s.contains('\0')
+}
+#[derive(Debug)]
+pub struct Session { pub id:i64, project:i64, repo:String }
+pub fn connect(provider:&str, repo:&Path, key:&str) -> Result<Session> {
+    ensure!(handoffs::PROVIDERS.contains(&provider),"Unsupported provider");
+    ensure!(valid(key,128),"Invalid session key");
+    let root=crate::repo_root(repo)?;
+    let common=workboard::common_dir(&root)?;
+    let root_str=root.to_str().context("Non-UTF8 repository path")?;
+    #[cfg(windows)]
+    let root_str=root_str.strip_prefix(r"\\?\").unwrap_or(root_str);
+    let c=queue::db()?; schema(&c)?;
+    // Do not replace the inventory's primary project path with a linked worktree.
+    c.execute("INSERT OR IGNORE INTO wb_projects(common_dir,path) VALUES (?,?)",params![common,root_str])?;
+    let project:i64=c.query_row("SELECT id FROM wb_projects WHERE common_dir=?",[common],|r|r.get(0))?;
+    c.execute("INSERT INTO wb_sessions(project_id,provider,session_key,label) VALUES (?,?,?,?) ON CONFLICT(project_id,provider,session_key) DO UPDATE SET last_seen=CURRENT_TIMESTAMP",params![project,provider,key,format!("{provider}:{key}")])?;
+    let id=c.query_row("SELECT id FROM wb_sessions WHERE project_id=? AND provider=? AND session_key=?",params![project,provider,key],|r|r.get(0))?;
+    Ok(Session{id,project,repo:root_str.into()})
+}
+fn item_scope(c:&Connection,s:&Session,item:i64)->Result<()> {
+    ensure!(c.query_row("SELECT EXISTS(SELECT 1 FROM wb_items WHERE id=? AND project_id=?)",params![item,s.project],|r|r.get::<_,bool>(0))?,"Unknown work item in this project");
+    Ok(())
+}
+fn claim(c:&mut Connection,s:&Session,item:i64,role:&str)->Result<i64>{
+    ensure!(matches!(role,"implementer"|"reviewer"|"tester"),"Invalid role");
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    item_scope(&tx,s,item)?;
+    if role=="implementer" {
+        let busy:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM wb_assignments WHERE item_id=? AND role='implementer' AND state!='completed' AND session_id!=?)",params![item,s.id],|r|r.get(0))?;
+        ensure!(!busy,"Another implementer owns this item; stale assignments require human reconciliation");
+    }
+    tx.execute("INSERT OR IGNORE INTO wb_assignments(item_id,session_id,role,state) VALUES (?,?,?,'active')",params![item,s.id,role])?;
+    let (id,state):(i64,String)=tx.query_row("SELECT id,state FROM wb_assignments WHERE item_id=? AND session_id=? AND role=?",params![item,s.id,role],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    ensure!(state!="completed","Assignment already completed; create a new work item for a new attempt");
+    tx.commit()?; Ok(id)
+}
+fn report(c:&mut Connection,s:&Session,id:i64,key:&str,state:&str,summary:&str)->Result<()>{
+    ensure!(valid(key,128)&&valid(summary,2000),"Invalid event key or summary");
+    ensure!(matches!(state,"active"|"waiting"|"blocked"|"completed"),"Invalid state");
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current:String=tx.query_row("SELECT state FROM wb_assignments WHERE id=? AND session_id=?",params![id,s.id],|r|r.get(0)).context("Assignment is not owned by this session")?;
+    let inserted=tx.execute("INSERT OR IGNORE INTO wb_activity(assignment_id,event_key,state,summary) VALUES (?,?,?,?)",params![id,key,state,summary])?;
+    if inserted==0 {
+        let same:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM wb_activity WHERE assignment_id=? AND event_key=? AND state=? AND summary=?)",params![id,key,state,summary],|r|r.get(0))?;
+        ensure!(same,"Event key reused with different content");
+    } else {
+        ensure!(current!="completed","Completed assignment is immutable");
+        tx.execute("UPDATE wb_assignments SET state=?,summary=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",params![state,summary,id])?;
+    }
+    tx.commit()?;Ok(())
+}
+fn question(c:&mut Connection,s:&Session,item:i64,key:&str,title:&str,body:&str)->Result<i64>{
+    ensure!(valid(key,128)&&valid(title,200)&&valid(body,32000),"Invalid question");
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    item_scope(&tx,s,item)?;
+    let existing:Option<i64>=rusqlite::OptionalExtension::optional(tx.query_row("SELECT request_id FROM wb_questions WHERE session_id=? AND question_key=?",params![s.id,key],|r|r.get(0)))?;
+    if let Some(id)=existing {
+        let same:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM requests r JOIN wb_request_context x ON x.request_id=r.id WHERE r.id=? AND r.title=? AND r.body=? AND x.work_item_id=?)",params![id,title,body,item],|r|r.get(0))?;
+        ensure!(same,"Question key reused with different content");
+        return Ok(id);
+    }
+    tx.execute("INSERT INTO requests(kind,repo,title,body) VALUES ('session_question',?,?,?)",params![s.repo,title,body])?;
+    let id=tx.last_insert_rowid();
+    tx.execute("INSERT INTO wb_questions(request_id,session_id,question_key) VALUES (?,?,?)",params![id,s.id,key])?;
+    tx.execute("INSERT INTO wb_request_context(request_id,work_item_id,intent) VALUES (?,?,'question')",params![id,item])?;
+    tx.commit()?;Ok(id)
+}
+/// Human-operated UI/CLI only. A reply is not a provider permission approval.
+pub fn answer(id:i64,answer:&str)->Result<()>{
+    ensure!(valid(answer,32000),"Invalid answer");
+    let mut c=queue::db()?;schema(&c)?;
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let n=tx.execute("UPDATE requests SET state='answered' WHERE id=? AND kind='session_question' AND state='pending' AND EXISTS(SELECT 1 FROM wb_questions WHERE request_id=?)",params![id,id])?;
+    ensure!(n==1,"Question no longer pending");
+    tx.execute("UPDATE wb_questions SET answer=? WHERE request_id=?",params![answer,id])?;
+    tx.commit()?;Ok(())
+}
+pub fn context(id:i64)->Result<Option<String>>{
+    use rusqlite::OptionalExtension;
+    let c=queue::db()?;schema(&c)?;
+    Ok(c.query_row("SELECT i.title || ' / ' || i.workstream || ' / ' || s.label || CASE WHEN q.acknowledged_at IS NULL THEN '' ELSE ' / response acknowledged' END FROM wb_questions q JOIN wb_request_context x ON x.request_id=q.request_id JOIN wb_items i ON i.id=x.work_item_id JOIN wb_sessions s ON s.id=q.session_id WHERE q.request_id=?",[id],|r|r.get(0)).optional()?)
+}
+pub fn assignments(item:i64)->Result<Vec<String>>{
+    let c=queue::db()?;schema(&c)?;
+    let mut st=c.prepare("SELECT s.label,a.role,a.state,a.summary,(julianday('now')-julianday(s.last_seen))*86400>120 FROM wb_assignments a JOIN wb_sessions s ON s.id=a.session_id WHERE a.item_id=? ORDER BY a.updated_at DESC LIMIT 50")?;
+    let rows=st.query_map([item],|r|Ok(format!("{} · {} · {}{} · {}",r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,if r.get::<_,bool>(4)? {" (heartbeat stale)"} else {""},r.get::<_,String>(3)?)))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+pub fn activity(item:i64)->Result<Vec<String>>{
+    let c=queue::db()?;schema(&c)?;
+    let mut st=c.prepare("SELECT e.created_at,s.label,e.state,e.summary FROM wb_activity e JOIN wb_assignments a ON a.id=e.assignment_id JOIN wb_sessions s ON s.id=a.session_id WHERE a.item_id=? ORDER BY e.id DESC LIMIT 20")?;
+    let rows=st.query_map([item],|r|Ok(format!("{} UTC · {} · {} · {}",r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+/// Cooperative resource lease. Fencing tokens only protect participating consumers.
+fn lease(c:&mut Connection,s:&Session,scope:&str,resource:&str,seconds:i64,release:Option<i64>)->Result<Value>{
+    ensure!(valid(resource,128)&&matches!(scope,"machine"|"project"),"Invalid resource");
+    let scope=if scope=="machine" {"machine".into()} else {format!("project:{}",s.project)};
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now:i64=tx.query_row("SELECT unixepoch()",[],|r|r.get(0))?;
+    if let Some(fence)=release {
+        let changed=tx.execute("UPDATE wb_leases SET expires_at=0 WHERE scope=? AND resource=? AND session_id=? AND fence=? AND expires_at>?",params![scope,resource,s.id,fence,now])?;
+        ensure!(changed==1,"Lease expired or not owned");
+        tx.commit()?;return Ok(json!({"released":true}));
+    }
+    ensure!((15..=3600).contains(&seconds),"Lease duration must be 15–3600 seconds");
+    // A new grant increments the fence even after release; the previous token cannot release it.
+    tx.execute("INSERT INTO wb_leases(scope,resource,session_id,expires_at,fence) VALUES (?,?,?,?,1) ON CONFLICT(scope,resource) DO UPDATE SET session_id=excluded.session_id,expires_at=excluded.expires_at,fence=CASE WHEN wb_leases.expires_at<=? THEN wb_leases.fence+1 ELSE wb_leases.fence END WHERE wb_leases.expires_at<=? OR wb_leases.session_id=excluded.session_id",params![scope,resource,s.id,now+seconds,now,now])?;
+    let (owner,expires,fence):(i64,i64,i64)=tx.query_row("SELECT session_id,expires_at,fence FROM wb_leases WHERE scope=? AND resource=?",params![scope,resource],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    tx.commit()?;
+    Ok(json!({"acquired":owner==s.id,"expires_at":expires,"fence":if owner==s.id {Some(fence)} else {None}}))
+}
+pub fn tools()->Value{
+    let text=json!({"type":"string"});let id=json!({"type":"integer","minimum":1});
+    let tool=|name:&str,description:&str,properties:Value| {
+        let required:Vec<_>=properties.as_object().unwrap().keys().collect();
+        json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
+    };
+    json!([
+        tool("heartbeat","Mark this cooperative session reachable",json!({})),
+        tool("list_work_items","List persisted work item identities in this project; historical entries can remain",json!({})),
+        tool("claim_work_item","Claim a work item in this project; one implementer at a time",json!({"item_id":id,"role":{"type":"string","enum":["implementer","reviewer","tester"]}})),
+        tool("report_progress","Report an idempotent activity event for your assignment",json!({"assignment_id":id,"event_key":text,"state":{"type":"string","enum":["active","waiting","blocked","completed"]},"summary":text})),
+        tool("request_decision","Ask the human a contextual question; not a permission bypass",json!({"item_id":id,"question_key":text,"title":text,"body":text})),
+        tool("poll_decisions","Poll your own questions and answers; explicitly acknowledge receipt",json!({})),
+        tool("acknowledge_decision","Acknowledge receipt of a human decision",json!({"request_id":id})),
+        tool("acquire_resource","Acquire or renew a cooperative lease; outside tools are not controlled",json!({"scope":{"type":"string","enum":["machine","project"]},"resource":text,"seconds":{"type":"integer","minimum":15,"maximum":3600}})),
+        tool("release_resource","Release a lease with the current fencing token",json!({"scope":{"type":"string","enum":["machine","project"]},"resource":text,"fence":id}))
+    ])
+}
+pub fn call(s:&Session,name:&str,args:&Value)->Result<Value>{
+    let mut c=queue::db()?;schema(&c)?;
+    c.execute("UPDATE wb_sessions SET last_seen=CURRENT_TIMESTAMP WHERE id=?",[s.id])?;
+    let a=args.as_object().context("Expected arguments object")?;
+    let n=|k:&str|a.get(k).and_then(Value::as_i64).filter(|v|*v>0).with_context(||format!("Invalid {k}"));
+    let t=|k:&str|a.get(k).and_then(Value::as_str).with_context(||format!("Invalid {k}"));
+    match (name,a.len()){
+        ("heartbeat",0)=>Ok(json!({"session_id":s.id})),
+        ("list_work_items",0)=>{
+            let mut st=c.prepare("SELECT id,title,workstream,item_key FROM wb_items WHERE project_id=? ORDER BY id DESC LIMIT 500")?;
+            let rows=st.query_map([s.project],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"title":r.get::<_,String>(1)?,"workstream":r.get::<_,String>(2)?,"key":r.get::<_,String>(3)?})))?;
+            Ok(json!({"items":rows.collect::<rusqlite::Result<Vec<_>>>()?,"warning":"Persisted identities; verify current GitHub state"}))
+        }
+        ("claim_work_item",2)=>Ok(json!({"assignment_id":claim(&mut c,s,n("item_id")?,t("role")?)?})),
+        ("report_progress",4)=>{report(&mut c,s,n("assignment_id")?,t("event_key")?,t("state")?,t("summary")?)?;Ok(json!({"recorded":true}))}
+        ("request_decision",4)=>Ok(json!({"request_id":question(&mut c,s,n("item_id")?,t("question_key")?,t("title")?,t("body")?)?,"state":"queued"})),
+        ("poll_decisions",0)=>{
+            let mut st=c.prepare("SELECT r.id,r.state,q.answer,q.acknowledged_at FROM wb_questions q JOIN requests r ON r.id=q.request_id WHERE q.session_id=? ORDER BY r.id DESC LIMIT 200")?;
+            let rows=st.query_map([s.id],|r|Ok(json!({"request_id":r.get::<_,i64>(0)?,"state":r.get::<_,String>(1)?,"answer":r.get::<_,Option<String>>(2)?,"acknowledged_at":r.get::<_,Option<String>>(3)?})))?;
+            Ok(json!(rows.collect::<rusqlite::Result<Vec<_>>>()?))
+        }
+        ("acknowledge_decision",1)=>{
+            let changed=c.execute("UPDATE wb_questions SET acknowledged_at=COALESCE(acknowledged_at,CURRENT_TIMESTAMP) WHERE request_id=? AND session_id=? AND EXISTS(SELECT 1 FROM requests WHERE id=wb_questions.request_id AND state IN ('answered','approved','rejected'))",params![n("request_id")?,s.id])?;
+            ensure!(changed==1,"No decision for this session");
+            Ok(json!({"acknowledged":true}))
+        }
+        ("acquire_resource",3)=>lease(&mut c,s,t("scope")?,t("resource")?,n("seconds")?,None),
+        ("release_resource",3)=>lease(&mut c,s,t("scope")?,t("resource")?,0,Some(n("fence")?)),
+        _=>anyhow::bail!("Unknown tool or unexpected arguments"),
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn setup()->(Connection,Session,Session){
+        let c=Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE requests(id INTEGER PRIMARY KEY,kind TEXT,repo TEXT,title TEXT,body TEXT,state TEXT DEFAULT 'pending');").unwrap();
+        schema(&c).unwrap();
+        c.execute_batch("INSERT INTO wb_projects VALUES (1,'p','p'),(2,'q','q'); INSERT INTO wb_items VALUES (1,1,'a','A','Area'),(2,2,'b','B','Area'); INSERT INTO wb_sessions(id,project_id,provider,session_key,label) VALUES (1,1,'claude','a','A'),(2,1,'codex','b','B');").unwrap();
+        (c,Session{id:1,project:1,repo:"p".into()},Session{id:2,project:1,repo:"p".into()})
+    }
+    #[test]fn claims_scoped_and_exclusive(){
+        let (mut c,a,b)=setup();
+        let id=claim(&mut c,&a,1,"implementer").unwrap();
+        assert_eq!(claim(&mut c,&a,1,"implementer").unwrap(),id);
+        assert!(claim(&mut c,&b,1,"implementer").is_err());
+        assert!(claim(&mut c,&a,2,"reviewer").is_err());
+        assert!(claim(&mut c,&b,1,"reviewer").is_ok());
+        report(&mut c,&a,id,"done","completed","Done").unwrap();
+        assert!(claim(&mut c,&b,1,"implementer").is_ok());
+        assert!(report(&mut c,&b,id,"bad","active","Bad").is_err());
+        assert!(report(&mut c,&a,id,"done","completed","Done").is_ok());
+        assert!(report(&mut c,&a,id,"done","active","Changed").is_err());
+    }
+    #[test]fn questions_idempotent_and_scoped(){
+        let (mut c,a,b)=setup();
+        let id=question(&mut c,&a,1,"k","Q","Body").unwrap();
+        assert_eq!(question(&mut c,&a,1,"k","Q","Body").unwrap(),id);
+        assert!(question(&mut c,&a,1,"k","Q","Changed").is_err());
+        assert!(question(&mut c,&a,2,"k","Q","Body").is_err());
+        assert_ne!(question(&mut c,&b,1,"k","Q","Body").unwrap(),id);
+    }
+    #[test]fn leases_fence_expired_owners(){
+        let (mut c,a,b)=setup();
+        let first=lease(&mut c,&a,"machine","verify",60,None).unwrap();
+        assert_eq!(first["acquired"],true);
+        assert_eq!(lease(&mut c,&b,"machine","verify",60,None).unwrap()["acquired"],false);
+        assert!(lease(&mut c,&b,"machine","verify",0,Some(1)).is_err());
+        lease(&mut c,&a,"machine","verify",0,Some(1)).unwrap();
+        assert_eq!(lease(&mut c,&b,"machine","verify",60,None).unwrap()["fence"],2);
+        assert!(lease(&mut c,&a,"machine","verify",0,Some(1)).is_err());
+    }
+}
