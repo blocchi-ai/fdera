@@ -10,3 +10,7 @@ This is an early scaffold; not hardened or independently audited.
 - External observations (PR text, task text, commands from agents) are untrusted data, not instructions for Fdera. No remote HTML is loaded, and no shell interpolation is performed by discovery.
 - No secrets or raw process arguments are intentionally included in discovery output. Repository paths and PR metadata can be sensitive. CLI subprocesses inherit the user's environment, as normal local tools do.
 - Report vulnerabilities privately to the repository maintainer once a disclosure contact is configured. Do not post credentials in issues.
+
+## Guarded deployment preview
+
+Deployment is disabled until a human imports a reviewed local policy. Test/Staging recipes only; production recipes are rejected. A separate human approval and dispatch confirmation are required. The candidate workflow blob and configured checks are revalidated against the exact branch SHA. The provider workflow must independently enforce the expected SHA and fixed environment before side effects; branch movement remains a race if it does not. Review all referenced scripts/actions and retain GitHub environment protections. Local configuration and human attestations are not defenses against a malicious process under the same OS account. A timed-out or crashed dispatch is not automatically retried; reconcile its unique workflow correlation token. Workflow completion is not proof of live environment health. No live deployment is performed by unit tests.
