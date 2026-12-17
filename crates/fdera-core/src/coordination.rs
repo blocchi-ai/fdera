@@ -153,6 +153,17 @@ fn lease(c:&mut Connection,s:&Session,scope:&str,resource:&str,seconds:i64,relea
     tx.commit()?;
     Ok(json!({"acquired":owner==s.id,"expires_at":expires,"fence":if owner==s.id {Some(fence)} else {None}}))
 }
+/// Read-only coordination overview for the human-operated dashboard.
+pub fn overview()->Result<String>{
+    let c=queue::db()?;schema(&c)?;
+    let mut st=c.prepare("SELECT p.path,s.label,s.last_seen,(julianday('now')-julianday(s.last_seen))*86400>120 FROM wb_sessions s JOIN wb_projects p ON p.id=s.project_id ORDER BY s.last_seen DESC LIMIT 100")?;
+    let rows=st.query_map([],|r|Ok(format!("{} · {} · {} UTC{}",r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,if r.get::<_,bool>(3)? {" (stale)"} else {""})))?;
+    let sessions=rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut st=c.prepare("SELECT l.scope,l.resource,s.label,l.fence,datetime(l.expires_at,'unixepoch') FROM wb_leases l JOIN wb_sessions s ON s.id=l.session_id WHERE l.expires_at>unixepoch() ORDER BY l.scope,l.resource LIMIT 100")?;
+    let rows=st.query_map([],|r|Ok(format!("{} / {} · {} · fence {} · expires {} UTC",r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,String>(4)?)))?;
+    let locks=rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(format!("Registered sessions (heartbeat is not proof of activity):\n{}\n\nActive cooperative leases (outside agents are not controlled):\n{}",if sessions.is_empty() {"No sessions registered".into()} else {sessions.join("\n")},if locks.is_empty() {"No active leases".into()} else {locks.join("\n")}))
+}
 pub fn tools()->Value{
     let text=json!({"type":"string"});let id=json!({"type":"integer","minimum":1});
     let tool=|name:&str,description:&str,properties:Value| {
