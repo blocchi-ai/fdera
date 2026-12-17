@@ -64,7 +64,7 @@ fn schema(c:&Connection)->Result<()>{
       request_id INTEGER PRIMARY KEY REFERENCES requests(id), common_dir TEXT NOT NULL,
       repository_id TEXT NOT NULL, repository TEXT NOT NULL, policy_revision INTEGER NOT NULL,
       environment TEXT NOT NULL, branch TEXT NOT NULL, candidate_sha TEXT NOT NULL,
-      recipe TEXT NOT NULL, expires_at INTEGER NOT NULL, dispatch_state TEXT NOT NULL DEFAULT 'not_dispatched',
+      recipe TEXT NOT NULL, correlation_token TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL, dispatch_state TEXT NOT NULL DEFAULT 'not_dispatched',
       run_id INTEGER, run_status TEXT, run_conclusion TEXT, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
       CREATE INDEX IF NOT EXISTS wb_deployments_target ON wb_deployments(common_dir,environment,candidate_sha);
     ")?;
@@ -182,8 +182,8 @@ fn queue_on(c:&mut Connection,common:&str,repo:&str,p:&Preflight)->Result<i64>{
       p.repository,p.recipe.environment,p.recipe.branch,p.candidate_sha,p.recipe.workflow_file,p.recipe.workflow_id,p.policy_revision);
     tx.execute("INSERT INTO requests(kind,repo,title,body) VALUES ('deployment',?,?,?)",params![repo,title,body])?;
     let req=tx.last_insert_rowid();
-    tx.execute("INSERT INTO wb_deployments(request_id,common_dir,repository_id,repository,policy_revision,environment,branch,candidate_sha,recipe,expires_at)
-      VALUES (?,?,?,?,?,?,?,?,?,unixepoch()+900)",params![req,common,p.repository_id,p.repository,p.policy_revision,p.recipe.environment,p.recipe.branch,p.candidate_sha,serde_json::to_string(&p.recipe)?])?;
+    tx.execute("INSERT INTO wb_deployments(request_id,common_dir,repository_id,repository,policy_revision,environment,branch,candidate_sha,recipe,correlation_token,expires_at)
+      VALUES (?,?,?,?,?,?,?,?,?,lower(hex(randomblob(16))),unixepoch()+900)",params![req,common,p.repository_id,p.repository,p.policy_revision,p.recipe.environment,p.recipe.branch,p.candidate_sha,serde_json::to_string(&p.recipe)?])?;
     tx.commit()?;Ok(req)
 }
 pub fn prepare(repo:&Path,environment:&str)->Result<i64>{
@@ -196,13 +196,13 @@ pub fn prepare(repo:&Path,environment:&str)->Result<i64>{
 #[derive(Debug,Serialize)]
 pub struct Deployment {
     pub request_id:i64,pub repo:String,pub environment:String,pub branch:String,pub candidate_sha:String,
-    pub approval_state:String,pub dispatch_state:String,pub expires_at:i64,pub run_id:Option<i64>,
+    pub approval_state:String,pub dispatch_state:String,pub expires_at:i64,pub run_id:Option<i64>,pub correlation_token:String,
     pub run_status:Option<String>,pub run_conclusion:Option<String>,
 }
 fn row(c:&Connection,id:i64)->Result<Deployment>{
-    Ok(c.query_row("SELECT d.request_id,r.repo,d.environment,d.branch,d.candidate_sha,r.state,d.dispatch_state,d.expires_at,d.run_id,d.run_status,d.run_conclusion
+    Ok(c.query_row("SELECT d.request_id,r.repo,d.environment,d.branch,d.candidate_sha,r.state,d.dispatch_state,d.expires_at,d.run_id,d.run_status,d.run_conclusion,d.correlation_token
       FROM wb_deployments d JOIN requests r ON r.id=d.request_id WHERE d.request_id=?",[id],|r|Ok(Deployment{
-      request_id:r.get(0)?,repo:r.get(1)?,environment:r.get(2)?,branch:r.get(3)?,candidate_sha:r.get(4)?,approval_state:r.get(5)?,dispatch_state:r.get(6)?,expires_at:r.get(7)?,run_id:r.get(8)?,run_status:r.get(9)?,run_conclusion:r.get(10)?}))?)
+      request_id:r.get(0)?,repo:r.get(1)?,environment:r.get(2)?,branch:r.get(3)?,candidate_sha:r.get(4)?,approval_state:r.get(5)?,dispatch_state:r.get(6)?,expires_at:r.get(7)?,run_id:r.get(8)?,run_status:r.get(9)?,run_conclusion:r.get(10)?,correlation_token:r.get(11)?}))?)
 }
 pub fn status(id:i64)->Result<Deployment>{let c=queue::db()?;schema(&c)?;row(&c,id)}
 fn reserve(c:&mut Connection,id:i64,common:&str,p:&Preflight,confirmed_sha:&str,migration_reviewed:bool)->Result<()>{
@@ -233,7 +233,7 @@ pub fn dispatch(id:i64,confirmed_sha:&str,migration_reviewed:bool)->Result<Deplo
     let endpoint=format!("repos/{}/actions/workflows/{}/dispatches",r.name,p.recipe.workflow_id);
     let reference=format!("ref={}",p.recipe.branch);
     let input_sha=format!("inputs[expected_sha]={}",p.candidate_sha);
-    let input_id=format!("inputs[fdera_request_id]={id}");
+    let input_id=format!("inputs[fdera_request_id]={}",d.correlation_token);
     let input_env=format!("inputs[environment]={}",p.recipe.environment);
     let result=capture("gh",&["api","--hostname",&r.host,"--method","POST",&endpoint,"-f",&reference,"-f",&input_sha,"-f",&input_id,"-f",&input_env],Some(&repo));
     // A timeout or crash may occur after remote acceptance. Never retry automatically.
@@ -252,16 +252,21 @@ pub fn reconcile(id:i64)->Result<Deployment>{
     let repo=crate::repo_root(Path::new(&d.repo))?;
     let (r,actual_id,actual_common)=identity(&repo)?;
     ensure!(common==actual_common&&remote_id==actual_id&&repository==format!("{}/{}",r.host,r.name),"Repository identity changed");
-    let data=release::get(&repo,&r,&format!("actions/workflows/{}/runs?event=workflow_dispatch&branch={}&per_page=100",recipe.workflow_id,recipe.branch))?;
+    let data=if let Some(run)=d.run_id {
+        let v=release::get(&repo,&r,&format!("actions/runs/{run}"))?;
+        serde_json::json!({"workflow_runs":[v]})
+    } else {
+        release::get(&repo,&r,&format!("actions/workflows/{}/runs?event=workflow_dispatch&branch={}&per_page=100",recipe.workflow_id,recipe.branch))?
+    };
     let runs=data["workflow_runs"].as_array().context("Workflow runs unavailable")?;
-    let expected=format!("fdera-{id}-{}",d.candidate_sha);
-    let matches=runs.iter().filter(|v|release::field(v,"display_title")==expected&&release::field(v,"head_sha")==d.candidate_sha&&v["id"].as_i64().is_some()).collect::<Vec<_>>();
+    let expected=format!("fdera-{}-{}",d.correlation_token,d.candidate_sha);
+    let matches=runs.iter().filter(|v|release::field(v,"display_title")==expected&&release::field(v,"head_sha")==d.candidate_sha&&v["id"].as_i64().is_some()&&v["workflow_id"].as_u64()==Some(recipe.workflow_id)).collect::<Vec<_>>();
     if matches.len()==1 {
         let run=matches[0];let run_id=run["id"].as_i64().unwrap();
         if let Some(previous)=d.run_id{ensure!(previous==run_id,"Conflicting workflow run identity");}
         c.execute("UPDATE wb_deployments SET dispatch_state='submitted',run_id=?,run_status=?,run_conclusion=?,updated_at=CURRENT_TIMESTAMP WHERE request_id=? AND (run_id IS NULL OR run_id=?)",
           params![run_id,run["status"].as_str(),run["conclusion"].as_str(),id,run_id])?;
-    }else if matches.len()>1{anyhow::bail!("Ambiguous workflow run correlation; reconcile manually");}
+    }else if matches.len()>1{anyhow::bail!("Ambiguous workflow run correlation; reconcile manually");}else if d.run_id.is_some(){anyhow::bail!("Previously linked workflow run identity no longer matches");}
     row(&c,id)
 }
 #[cfg(test)]
