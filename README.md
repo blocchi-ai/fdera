@@ -1,5 +1,7 @@
 # Fdera
 
+See the [Windows coordination guide](docs/coordination-guide.md) for recent sessions, local work items, resource queues, validation workflows, project policy and operating limits.
+
 **Local development control plane for humans and AI coding agents.**
 
 Fdera brings processes, Docker, Git worktrees, GitHub PRs and workflow status, and agent-to-agent delegation into one local-first workspace. It is Windows-first, with macOS as the next supported platform. No hosted account or cloud service is required by Fdera itself.

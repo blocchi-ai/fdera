@@ -50,3 +50,7 @@ pub fn repo_root(path: &Path) -> Result<PathBuf> {
     let result = capture("git", &["rev-parse", "--show-toplevel"], Some(&path))?;
     Ok(PathBuf::from(result.trim()).canonicalize()?)
 }
+pub mod recent;
+pub mod domain;
+pub mod checks;
+pub mod resources;

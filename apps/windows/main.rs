@@ -12,7 +12,7 @@ fn main() {
 
 #[cfg(windows)]
 mod dashboard {
-    use fdera_core::{coordination, policy, projects, queue, release, workboard};
+    use fdera_core::{recent,coordination, policy, projects, queue, release, workboard};
     use std::{
         cell::RefCell,
         ptr::{null, null_mut},
@@ -54,7 +54,7 @@ mod dashboard {
         Board,
         Worktrees,
         WorkItem(i64),
-        Coordination,
+        NewItem(String), Recent, Provider(usize), Coordination,
         ReleaseEvidence(String),
         CleanupPreview,
         ReleasePlan(String),
@@ -76,8 +76,10 @@ mod dashboard {
         inbox: bool,
         editing: bool,
         answer_question: Option<i64>,
+        correction:Option<i64>,retry:Option<String>,new_item:Option<String>,
+        loading_history:bool,
         instruction_item: Option<i64>,
-        report_busy: bool,
+        report_busy: Option<&'static str>, recent:bool, provider:Option<usize>, history:Vec<recent::Row>, issues:Vec<String>,
         busy: bool,
         scroll: i32,
         limit: i32,
@@ -87,10 +89,11 @@ mod dashboard {
     const REPORT_READY: u32 = WM_APP + 1;
     static REPORT: Mutex<Option<(String,String)>> = Mutex::new(None);
     unsafe fn report(hwnd: HWND, title: &'static str, job: impl FnOnce() -> String + Send + 'static) {
-        if STATE.with(|s| std::mem::replace(&mut s.borrow_mut().report_busy,true)) {
-            MessageBoxW(hwnd,wide("A read-only report is already running.").as_ptr(),wide("Fdera").as_ptr(),MB_OK);
+        if let Some(active)=STATE.with(|s|s.borrow().report_busy){
+            MessageBoxW(hwnd,wide(&format!("{active} is still running. No new action started. Try again when it finishes.")).as_ptr(),wide("Fdera").as_ptr(),MB_OK);
             return;
         }
+        STATE.with(|s|s.borrow_mut().report_busy=Some(title));
         InvalidateRect(hwnd,null(),0);
         let address=hwnd as usize;
         std::thread::spawn(move || {
@@ -99,8 +102,21 @@ mod dashboard {
             PostMessageW(address as HWND,REPORT_READY,0,0);
         });
     }
+    const HISTORY_READY:u32=WM_APP+2;
+    static HISTORY: Mutex<Option<(Vec<recent::Row>,Vec<String>)>>=Mutex::new(None);
+    unsafe fn history(hwnd:HWND){
+        if STATE.with(|s|std::mem::replace(&mut s.borrow_mut().loading_history,true)){return}
+        let address=hwnd as usize;
+        std::thread::spawn(move||{
+            *HISTORY.lock().unwrap()=Some(recent::scan());
+            PostMessageW(address as HWND,HISTORY_READY,0,0);
+        });
+    }
+    const LOCAL_READY:u32=WM_APP+3;
+    static LOCAL: Mutex<Option<(projects::Inventory,Vec<queue::Request>)>>=Mutex::new(None);
     static READY: Mutex<Option<(projects::Inventory, workboard::Board, Vec<queue::Request>)>> = Mutex::new(None);
     unsafe fn refresh(hwnd: HWND) {
+        if STATE.with(|s|s.borrow().recent){history(hwnd);return;}
         if STATE.with(|state| std::mem::replace(&mut state.borrow_mut().busy, true)) {
             return;
         }
@@ -108,6 +124,8 @@ mod dashboard {
         let address = hwnd as usize;
         std::thread::spawn(move || {
             let mut data = projects::inventory(&saved());
+            *LOCAL.lock().unwrap()=Some((projects::Inventory{projects:data.projects.iter().map(|p|projects::Project{path:p.path.clone(),trees:p.trees.clone()}).collect(),errors:data.errors.clone()},queue::list().unwrap_or_default()));
+            PostMessageW(address as HWND,LOCAL_READY,0,0);
             let board = workboard::scan(&data);
             let rows = queue::list().unwrap_or_else(|e| {
                 data.errors.push(format!("Inbox: {e}"));
@@ -193,20 +211,22 @@ mod dashboard {
         c.text(34, 30, 24, 23, BG, true, "F");
         c.text(70, 27, 140, 25, WHITE, true, "Fdera");
         state.buttons.clear();
+        let scope=state.selected.clone();
+        let inbox:std::collections::HashSet<_>=state.requests.iter().filter(|r|recent::matches(&state.data,scope.as_deref(),&r.repo)).map(|r|r.id).collect();
         let pending = state
             .requests
             .iter()
-            .filter(|r| r.state == "pending")
+            .filter(|r| inbox.contains(&r.id) && !r.deferred && r.state == "pending")
             .count();
         for (i, (label, active, action)) in [
             (
                 "Work board".to_owned(),
-                !state.inbox && !state.worktrees && state.selected.is_none(),
+                !state.inbox && !state.worktrees && !state.recent,
                 Action::Board,
             ),
             (
-                "All worktrees".to_owned(),
-                !state.inbox && state.worktrees && state.selected.is_none(),
+                "Worktrees".to_owned(),
+                state.worktrees,
                 Action::Worktrees,
             ),
             (
@@ -214,6 +234,7 @@ mod dashboard {
                 state.inbox,
                 Action::Inbox,
             ),
+            ("Recent sessions".to_owned(),state.recent,Action::Recent),
         ]
         .into_iter()
         .enumerate()
@@ -233,17 +254,18 @@ mod dashboard {
             );
             hit(state, 14, y, 194, 40, action);
         }
-        c.text(30, 250, 166, 15, WHITE, true, "Sessions & locks");
-        hit(state, 14, 239, 194, 40, Action::Coordination);
-        c.text(30, 291, 166, 15, WHITE, true, if state.report_busy {"Report running…"} else {"Cleanup preview"});
-        hit(state,14,280,194,40,Action::CleanupPreview);
-        c.text(28, 343, 160, 12, DIM, true, "PROJECTS");
+        c.text(30,295,166,15,if state.report_busy.is_some(){GOLD}else{WHITE},true,&state.report_busy.map(|t|format!("{}…",t.split(" · ").last().unwrap_or(t))).unwrap_or_else(||"Cleanup preview".into()));
+        if state.report_busy.is_none(){hit(state,14,284,194,40,Action::CleanupPreview);}
+        c.text(28,338,178,12,DIM,true,"PROJECT FILTER");
+        c.text(30,363,166,15,if scope.is_none(){MINT}else{WHITE},true,"All projects");
+        hit(state,14,354,194,36,Action::Select(None));
+
         for (i, p) in state.data.projects.iter().enumerate() {
-            let y = 370 + i as i32 * 43;
+            let y=391+i as i32*38;
             if y > height - 115 {
                 break;
             }
-            let active = !state.inbox && state.selected.as_ref() == Some(&p.path);
+            let active = state.selected.as_ref() == Some(&p.path);
             if active {
                 c.rect(14, y, 194, 38, 0x3b3626, 14);
             }
@@ -272,18 +294,11 @@ mod dashboard {
         hit(state, 16, height - 65, 190, 42, Action::Edit);
         let x = 254;
         let w = width - x - 32;
-        c.text(x, 25, w - 150, 12, DIM, true, "LOCAL WORKSPACE");
+        c.text(x, 25, w - 150, 12, DIM, true, &format!("PROJECT  /  {}",scope.as_deref().and_then(|s|s.rsplit('/').next()).unwrap_or("All projects")));
         let title = if state.editing {
-            if state.instruction_item.is_some() { "Send instruction" } else if state.answer_question.is_some() { "Answer agent" } else { "Edit projects" }
-        } else if state.inbox {
-            "Inbox"
-        } else {
-            state
-                .selected
-                .as_deref()
-                .and_then(|s| s.rsplit(['/', '\\']).next())
-                .unwrap_or(if state.worktrees { "Worktrees" } else { "Work board" })
-        };
+            if state.correction.is_some(){"Edit item links"}else if state.retry.is_some(){"Retry failed checks"}else if state.new_item.is_some(){"New work item"}else if state.instruction_item.is_some() { "Send instruction" } else if state.answer_question.is_some() { "Answer agent" } else { "Edit projects" }
+        } else if state.recent {"Recent sessions"} else if state.inbox {"Inbox"} else if state.worktrees {"Worktrees"} else {"Work board"};
+
         c.text(x, 46, w - 140, 31, WHITE, true, title);
         if state.editing {
             c.text(
@@ -293,10 +308,10 @@ mod dashboard {
             16,
             DIM,
             false,
-            if state.instruction_item.is_some() {"First line: session ID. Remaining lines: instruction. Provider permissions still apply."} else if state.answer_question.is_some() {"Type a response to the agent. This is not permission to execute a provider operation."} else {"One full repository path per line. Removing a path only removes it from this list."},
+            if state.correction.is_some(){"One line: depends ID, parent ID, include URL, exclude URL, reset URL, done or reopen."}else if state.retry.is_some(){"Enter the numeric GitHub run ID. Only a registered test workflow at the current SHA is eligible."}else if state.new_item.is_some(){"Line 1: title. Line 2: workstream. Remaining lines: objective and acceptance checks."}else if state.instruction_item.is_some() {"First line: session ID. Remaining lines: instruction. Provider permissions still apply."} else if state.answer_question.is_some() {"Type a response to the agent. This is not permission to execute a provider operation."} else {"One full repository path per line. Removing a path only removes it from this list."},
         );
             c.rect(x, height - 74, 138, 40, MINT, 14);
-            c.text(x + 17, height - 65, 120, 15, BG, true, if state.instruction_item.is_some() {"Queue message"} else if state.answer_question.is_some() {"Send answer"} else {"Save projects"});
+            c.text(x + 17, height - 65, 120, 15, BG, true, if state.correction.is_some(){"Apply"}else if state.retry.is_some(){"Preflight"}else if state.new_item.is_some(){"Create item"}else if state.instruction_item.is_some() {"Queue message"} else if state.answer_question.is_some() {"Send answer"} else {"Save projects"});
             hit(state, x, height - 74, 138, 40, Action::Save);
             c.text(x + 164, height - 65, 100, 15, WHITE, true, "Cancel");
             hit(state, x + 150, height - 74, 110, 40, Action::Cancel);
@@ -309,13 +324,19 @@ mod dashboard {
                 15,
                 BG,
                 true,
-                if state.busy {
+                if state.busy && !state.recent || state.loading_history && state.recent {
                     "Scanning…"
                 } else {
                     "↻   Refresh"
                 },
             );
             hit(state, width - 155, 38, 123, 40, Action::Refresh);
+            if !state.recent && !state.inbox && !state.worktrees && !state.busy{
+                if let Some(path)=scope.clone(){
+                    c.text(width-278,49,111,15,MINT,true,"Actions  ▾");
+                    hit(state,width-287,38,122,40,Action::NewItem(path));
+                }
+            }
             let projects: Vec<_> = state
                 .data
                 .projects
@@ -335,14 +356,15 @@ mod dashboard {
                 .count();
             let items: Vec<_> = state.board.items.iter()
                 .filter(|i| state.selected.as_ref().is_none_or(|p| p == &i.project)).collect();
-            let metrics = if state.inbox {
-                [("Pending", pending, GOLD), ("Requests", state.requests.len(), MINT),
-                 ("Completed", state.requests.iter().filter(|r|r.state=="completed").count(), LILAC)]
+            let history:Vec<_>=state.history.iter().filter(|r|r.in_scope(&state.data,scope.as_deref())).collect();
+            let metrics=if state.recent {recent::APPS.map(|app|(app,history.iter().filter(|r|r.app==app).count(),MINT))}else if state.inbox {
+                [("Pending", pending, GOLD), ("Requests", inbox.len(), MINT),
+                 ("Completed", state.requests.iter().filter(|r|inbox.contains(&r.id)&&r.state=="completed").count(), LILAC)]
             } else if state.worktrees {
                 [("Worktrees", count, MINT), ("Modified", modified, GOLD), ("Behind upstream", behind, LILAC)]
             } else {
                 [("Observed work", items.len(), MINT),
-                 ("Blocked", items.iter().filter(|i| i.stage=="Blocked").count(), GOLD),
+                 ("Blocked", items.iter().filter(|i| i.stage=="Blocked"||!i.evidence.blockers.is_empty()).count(), GOLD),
                  ("Stale / partial", items.iter().filter(|i| i.stale).count(), LILAC)]
             };
             let card = (w - 28) / 3;
@@ -351,12 +373,21 @@ mod dashboard {
             .enumerate()
             {
                 let left = x + (card + 14) * i as i32;
-                c.rect(left, 105, card, 88, PANEL, 22);
+                let active=state.recent && state.provider==Some(i);
+                c.rect(left, 105, card, 88, if active {0x3b3626}else{PANEL}, 22);
+                if state.recent {
+                    state.buttons.push((RECT{left,top:105,right:left+card,bottom:193},Action::Provider(i)));
+                    c.text(left+card-84,156,70,13,if active{MINT}else{DIM},true,if active{"Show all"}else{"Filter"});
+                }
                 c.text(left + 18, 117, card - 32, 14, DIM, true, label);
                 c.text(left + 18, 139, card - 32, 30, color, true, &n.to_string());
                 c.rect(left + card - 28, 123, 9, 9, color, 9);
             }
-            if !state.inbox && state.worktrees {
+            if state.recent {
+                c.text(x,217,w-180,15,DIM,false,"Last update · open tabs unknown · refreshes every 30s");
+                c.text(x+w-168,217,168,15,MINT,true,"Fdera agents & locks");
+                state.buttons.push((RECT{left:x+w-175,top:205,right:x+w,bottom:247},Action::Coordination));
+            } else if !state.inbox && state.worktrees {
                 for (i, label) in ["All", "Modified"].iter().enumerate() {
                     let left = x + i as i32 * 62;
                     let active = state.dirty == (i == 1);
@@ -384,7 +415,7 @@ mod dashboard {
                 }
             } else {
                 c.text(x, 217, w - 295, 16, WHITE, true, if state.inbox {"Requests and handoffs"} else {"Work items · select a row for details"});
-                if !state.inbox && !state.busy {
+                if !state.inbox && !state.busy && state.report_busy.is_none() {
                     if let Some(path) = state.selected.clone() {
                         c.rect(x + w - 140, 208, 140, 37, PANEL, 12);
                         c.text(x + w - 125, 216, 120, 15, MINT, true, "Plan deploy");
@@ -399,7 +430,7 @@ mod dashboard {
             let row = 64;
             let visible = ((height - top - 57) / row).max(1);
             let mut entries = Vec::new();
-            for error in &state.data.errors {
+            for error in &state.data.errors { if state.recent || scope.as_ref().is_some_and(|s|!error.starts_with(s)){continue}
                 entries.push((
                     error.clone(),
                     "Scan issue".into(),
@@ -409,16 +440,29 @@ mod dashboard {
                     Action::Details(error.clone()),
                 ));
             }
-            if !state.inbox && !state.worktrees {
-                for error in &state.board.errors {
+            if state.recent {
+                for issue in &state.issues {entries.push((issue.clone(),"Local metadata".into(),String::new(),"Unavailable".into(),GOLD,Action::Details(issue.clone())));}
+                for r in history{
+                    if state.provider.is_some_and(|i|recent::APPS[i]!=r.app){continue}
+                    let path=if r.app==recent::APPS[1]{
+                        state.data.projects.iter().flat_map(|g|g.trees.iter()).filter_map(|t|t["worktree"].as_str()).find(|p|r.paths.iter().any(|s|s.replace('/',"-").eq_ignore_ascii_case(&p.replace(['/','.'],"-")))).map(str::to_owned).unwrap_or_else(||format!("Project key · {}",r.paths.join(", ")))
+                    }else{r.paths.join(", ")};
+                    let title=if r.title.is_empty(){r.id.clone()}else{r.title.split_whitespace().collect::<Vec<_>>().join(" ")};
+                    let age=recent::age(r.time);
+                    let path=format!("{}  ·  {path}",r.signal);
+                    let detail=format!("{} · {}\n{}\n\n{}\n{}\n\nLocal history only. This does not confirm an open window or running agent.",r.app,age,title,path,r.id);
+                    entries.push((title,path,age,r.app.into(),if r.app==recent::APPS[0]{MINT}else if r.app==recent::APPS[1]{GOLD}else{LILAC},Action::Details(detail)));
+                }
+            } else if !state.inbox && !state.worktrees {
+                for error in &state.board.errors { if scope.as_ref().is_some_and(|s|!error.starts_with(s)){continue}
                     entries.push((error.clone(), "Workboard source".into(), String::new(), "Partial".into(), GOLD, Action::Details(error.clone())));
                 }
                 for i in items {
                     let project = i.project.rsplit(['/', '\\']).next().unwrap_or(&i.project);
-                    entries.push((i.title.clone(), format!("{} / {} · {}",project,i.workstream,i.next_action), format!("{} agents*",i.observed_agents.len()), i.stage.clone(), if i.stale || i.stage=="Blocked" {GOLD} else {LILAC}, Action::WorkItem(i.id)));
+                    entries.push((i.title.clone(), format!("{} / {} · {}",i.evidence.group.as_deref().unwrap_or(project),i.workstream,i.evidence.participants.first().unwrap_or(&i.next_action)), if i.evidence.pending>0{format!("{} pending",i.evidence.pending)}else if !i.evidence.participants.is_empty(){format!("{} assigned",i.evidence.participants.len())}else if i.observed_agents.is_empty(){"Unknown".into()}else{format!("{} observed",i.observed_agents.len())}, if !i.evidence.blockers.is_empty(){"Blocked".into()}else{i.stage.clone()}, if !i.evidence.blockers.is_empty()||i.stale || i.stage=="Blocked" {GOLD} else {LILAC}, Action::WorkItem(i.id)));
                 }
             } else if state.inbox {
-                for r in &state.requests {
+                for r in &state.requests { if !inbox.contains(&r.id){continue}
                     entries.push((
                         r.title.clone(),
                         format!(
@@ -428,7 +472,7 @@ mod dashboard {
                             r.target.as_deref().unwrap_or("Human")
                         ),
                         format!("#{}", r.id),
-                        r.state.clone(),
+                        if r.deferred{"Deferred".into()}else{r.state.clone()},
                         LILAC,
                         Action::Review(r.id),
                     ));
@@ -498,7 +542,7 @@ mod dashboard {
                     17,
                     DIM,
                     false,
-                    if state.busy {
+                    if state.recent && state.loading_history {"Reading provider indexes…"} else if state.recent {"No local sessions found for this selection."} else if state.busy {
                         "Reading repositories…"
                     } else if state.inbox {
                         "Your inbox is empty."
@@ -560,13 +604,38 @@ mod dashboard {
         DeleteDC(dc);
         EndPaint(hwnd, &ps);
     }
+    unsafe fn menu(hwnd:HWND,labels:&[&str])->usize{
+        let m=CreatePopupMenu();
+        if m.is_null(){return 0;}
+        for (i,label) in labels.iter().enumerate(){AppendMenuW(m,MF_STRING,i+1,wide(label).as_ptr());}
+        let mut point=POINT{x:0,y:0};GetCursorPos(&mut point);
+        let choice=TrackPopupMenu(m,TPM_RETURNCMD|TPM_NONOTIFY,point.x,point.y,0,hwnd,null_mut());
+        DestroyMenu(m);choice as usize
+    }
     unsafe fn perform(hwnd: HWND, action: Action) {
         let editor = GetDlgItem(hwnd, 1);
         match action {
             Action::Refresh => refresh(hwnd),
+            Action::NewItem(path)=>{
+                match menu(hwnd,&["New work item","Run registered tests…","Retry failed validation…","Resources and conflicts","Release status","Plan deployment…"]){
+                    1=>{},
+                    2=>{report(hwnd,"Fdera · Validation preflight",move||fdera_core::checks::prepare(std::path::Path::new(&path),None).map(|n|format!("Open Inbox request #{n} to review. No workflow started.")).unwrap_or_else(|e|e.to_string()));return;},
+                    3=>{STATE.with(|s|{let mut s=s.borrow_mut();s.editing=true;s.retry=Some(path);});SetWindowTextW(editor,wide("").as_ptr());ShowWindow(editor,SW_SHOW);InvalidateRect(hwnd,null(),0);return;},
+                    4=>{report(hwnd,"Fdera · Resource report",move||fdera_core::resources::report(Some(&path)));return;},
+                    5=>{perform(hwnd,Action::ReleaseEvidence(path));return;},
+                    6=>{perform(hwnd,Action::ReleasePlan(path));return;},
+                    _=>return,
+                }
+                STATE.with(|s|{let mut s=s.borrow_mut();s.editing=true;s.new_item=Some(path);s.instruction_item=None;s.answer_question=None;});
+                SetWindowTextW(editor,wide("").as_ptr());ShowWindow(editor,SW_SHOW);
+            }
+            Action::Recent => {
+                STATE.with(|s|{let mut s=s.borrow_mut();s.recent=true;s.provider=None;s.inbox=false;s.worktrees=false;s.scroll=0;});
+                history(hwnd);
+            }
             Action::Coordination => {
-                let info=coordination::overview().unwrap_or_else(|e|e.to_string());
-                MessageBoxW(hwnd,wide(&info).as_ptr(),wide("Fdera · Sessions & locks").as_ptr(),MB_OK);
+                let scope=STATE.with(|s|s.borrow().selected.clone());
+                report(hwnd,"Fdera · Resources",move||fdera_core::resources::report(scope.as_deref()));
             }
             Action::ReleaseEvidence(path) => {
                 report(hwnd,"Fdera · Release evidence",move || release::inspect(std::path::Path::new(&path)).map(|r|r.summary()).unwrap_or_else(|e|format!("Release evidence unavailable: {e}")));
@@ -613,16 +682,25 @@ mod dashboard {
             Action::WorkItem(id) => {
                 let item = STATE.with(|cell| cell.borrow().board.items.iter().find(|i| i.id == id).cloned());
                 if let Some(i) = item {
-                    let artifacts = i.artifacts.iter().map(|a| format!("{} #{}: {} [{}]\n{}",a.kind,a.number,a.title,a.state,a.url)).collect::<Vec<_>>().join("\n");
+                    let option=menu(hwnd,&["Details and actions","Manage dependencies and links…"]);
+                    if option==0{return;}
+                    if option==2{
+                        STATE.with(|s|{let mut s=s.borrow_mut();s.editing=true;s.correction=Some(id);});
+                        SetWindowTextW(editor,wide("").as_ptr());ShowWindow(editor,SW_SHOW);InvalidateRect(hwnd,null(),0);return;
+                    }
+                    let artifacts = i.artifacts.iter().map(|a| format!("{} #{}: {} [{}]\n{}\n{}\n{}",a.kind,a.number,a.title,a.state,a.url,a.revision,a.checks.iter().take(6).cloned().collect::<Vec<_>>().join("\n"))).collect::<Vec<_>>().join("\n");
                     let agents = if i.observed_agents.is_empty() { "Unknown / no checkout evidence".into() } else { i.observed_agents.join("\n") };
                     let assignments=coordination::assignments(id).map(|v|if v.is_empty() {"None declared".into()} else {v.join("\n")}).unwrap_or_else(|e|format!("Unavailable: {e}"));
                     let activity=coordination::activity(id).map(|v|if v.is_empty() {"No reported activity".into()} else {v.join("\n")}).unwrap_or_else(|e|format!("Unavailable: {e}"));
                     let details = format!("{}\n{} / {}\nStatus: {}\nNext: {}\n\nArtifacts:\n{}\n\nWorktrees:\n{}\n\nObserved agents (not assignments):\n{}\n\nDeclared assignments:\n{}\n\nRecent activity:\n{}",i.title,i.project,i.workstream,i.stage,i.next_action,artifacts,i.worktrees.join("\n"),agents,assignments,activity);
                     let history=coordination::command_history(id).map(|v|if v.is_empty() {"None".into()} else {v.join("\n")}).unwrap_or_else(|e|format!("Unavailable: {e}"));
+                    let e=&i.evidence;
+                    let details=format!("Item #{id} · {}\nObjective: {}\nDependencies: {}\nBlockers: {}\nPending decisions: {}\n{}\n\nRecent evidence (reported, unverified):\n{}",e.group.as_deref().unwrap_or(&i.project),if e.objective.is_empty(){&i.title}else{&e.objective},e.dependencies.join(", "),e.blockers.join(", "),e.pending,details,e.timeline.join("\n"));
                     let details=format!("{details}\n\nRecent instructions:\n{}",history.chars().take(3500).collect::<String>());
-                    let prompt = if i.stale { details } else { format!("{details}\n\nYes: request review. No: send instruction to an assigned session. Cancel: leave unchanged.") };
-                    let choice = MessageBoxW(hwnd,wide(&prompt).as_ptr(),wide("Fdera · Work item").as_ptr(),if i.stale { MB_OK } else { MB_YESNOCANCEL | MB_DEFBUTTON3 });
-                    if !i.stale && choice == IDNO {
+                    let unavailable=i.stale||STATE.with(|s|s.borrow().busy);
+                    let prompt = if unavailable { format!("{details}\n\nRefresh or review stale evidence before sending commands.") } else { format!("{details}\n\nYes: choose an agent task. No: send instruction to an assigned session. Cancel: leave unchanged.") };
+                    let choice = MessageBoxW(hwnd,wide(&prompt).as_ptr(),wide("Fdera · Work item").as_ptr(),if unavailable { MB_OK } else { MB_YESNOCANCEL | MB_DEFBUTTON3 });
+                    if !unavailable && choice == IDNO {
                         match coordination::recipients(id) {
                             Ok(recipients) if !recipients.is_empty()=>{
                                 let options=recipients.iter().map(|r|format!("{} · {} · {}{}",r.id,r.label,r.role,if r.stale {" (heartbeat stale)"} else {""})).collect::<Vec<_>>().join("\n");
@@ -636,12 +714,11 @@ mod dashboard {
                             Ok(_)=>{MessageBoxW(hwnd,wide("No assigned cooperative sessions for this work item.").as_ptr(),wide("Fdera").as_ptr(),MB_OK);}
                             Err(e)=>{MessageBoxW(hwnd,wide(&e.to_string()).as_ptr(),wide("Fdera").as_ptr(),MB_OK);}
                         }
-                    } else if !i.stale && choice==IDYES {
-                        let pick=MessageBoxW(hwnd,wide("Request a read-only review? Yes: Claude. No: Codex. Cancel: leave unchanged.").as_ptr(),wide("Fdera · Review").as_ptr(),MB_YESNOCANCEL | MB_DEFBUTTON3);
-                        if pick!=IDYES && pick!=IDNO {return;}
-                        let target=if pick==IDYES {"claude"} else {"codex"};
-                        let message=match workboard::request_review(id,target) {
-                            Ok(n)=>format!("Review request #{n} queued. Approve it in Inbox; recipient must poll the handoff."),
+                    } else if !unavailable && choice==IDYES {
+                        let intent=match menu(hwnd,&["Review","Delegate planning","Plan tests","Assess CI retry","Propose rollback"]){1=>"review",2=>"delegate",3=>"tests",4=>"retry_ci",5=>"rollback",_=>return};
+                        let target=match menu(hwnd,&["Claude","Codex","Antigravity","ChatGPT"]){1=>"claude",2=>"codex",3=>"antigravity",4=>"chatgpt",_=>return};
+                        let message=match workboard::request_task(id,target,intent) {
+                            Ok(n)=>format!("{intent} request #{n} queued. Approve it in Inbox; recipient must poll the handoff."),
                             Err(e)=>e.to_string(),
                         };
                         MessageBoxW(hwnd,wide(&message).as_ptr(),wide("Fdera").as_ptr(),MB_OK);
@@ -650,6 +727,20 @@ mod dashboard {
                 }
             }
             Action::Review(id) => {
+                if STATE.with(|cell|cell.borrow().requests.iter().any(|r|r.id==id&&r.kind=="validation"&&matches!(r.state.as_str(),"dispatching"|"submitted"|"running"|"unknown"))){
+                    report(hwnd,"Fdera · Validation result",move||fdera_core::checks::reconcile(id).unwrap_or_else(|e|e.to_string()));return;
+                }
+                if STATE.with(|cell|cell.borrow().requests.iter().any(|r|r.id==id&&r.kind=="validation"&&r.state=="approved")){
+                    match fdera_core::checks::confirmation(id){
+                        Ok((message,sha))=>{
+                            if MessageBoxW(hwnd,wide(&message).as_ptr(),wide("Fdera · Confirm validation").as_ptr(),MB_OKCANCEL|MB_DEFBUTTON2|MB_ICONWARNING)==IDOK {
+                                report(hwnd,"Fdera · Validation dispatch",move||fdera_core::checks::dispatch(id,&sha).unwrap_or_else(|e|e.to_string()));
+                            }
+                        }
+                        Err(e)=>{MessageBoxW(hwnd,wide(&e.to_string()).as_ptr(),wide("Validation unavailable").as_ptr(),MB_OK);}
+                    }
+                    return;
+                }
                 let deployment=STATE.with(|cell|cell.borrow().requests.iter().any(|r|r.id==id&&r.kind=="deployment"));
                 if deployment {
                     match policy::status(id) {
@@ -693,6 +784,21 @@ mod dashboard {
                     })
                 });
                 if let Some((pending, is_question, mut message)) = question {
+                    let kind=STATE.with(|s|s.borrow().requests.iter().find(|r|r.id==id).map(|r|r.kind.clone()).unwrap_or_default());
+                    let risk=match kind.as_str(){"validation"=>"Validation · requires explicit dispatch","deployment"=>"Deployment · explicit dispatch required","delegation"=>"New provider process · requires separate launch","handoff"=>"Agent handoff · delivery requires polling","session_question"=>"Answer · delivery requires acknowledgment",_=>"Human decision · inspect the request before approval"};
+                    message=format!("Request #{id} · {risk}\n{message}\n\nHistory (UTC)\n{}",queue::audit(id).unwrap_or_else(|_|"Unavailable".into()));
+                    if pending && !matches!(kind.as_str(),"deployment"|"validation"){
+                        let choices=if is_question{vec!["View question and decide","Defer for one hour","Request clarification…"]}else{vec!["View request and decide","Defer for one hour"]};
+                        match menu(hwnd,&choices){
+                            3=>{
+                                if MessageBoxW(hwnd,wide(&format!("{message}\n\nAsk the originating session to resubmit with scope, risks, options and a recommendation? This closes this question without approval.")).as_ptr(),wide("Clarify").as_ptr(),MB_OKCANCEL|MB_DEFBUTTON2)==IDOK{
+                                    if let Err(e)=coordination::clarify(id){MessageBoxW(hwnd,wide(&e.to_string()).as_ptr(),wide("Fdera").as_ptr(),MB_OK);}
+                                    refresh(hwnd);
+                                } return;
+                            }
+                            1=>{},2=>{if let Err(e)=queue::defer(id){MessageBoxW(hwnd,wide(&e.to_string()).as_ptr(),wide("Fdera").as_ptr(),MB_OK);}refresh(hwnd);return;},_=>return
+                        }
+                    }
                     if is_question {
                         match coordination::context(id) {
                             Ok(Some(context))=>message.push_str(&format!("\n\nContext: {context}")),
@@ -752,6 +858,51 @@ mod dashboard {
                 ShowWindow(editor, SW_SHOW);
             }
             Action::Save | Action::Cancel => {
+                let correcting=STATE.with(|cell|cell.borrow().correction);
+                if let Some(item)=correcting{
+                    if matches!(action,Action::Save){
+                        let mut buf=vec![0u16;GetWindowTextLengthW(editor) as usize+1];
+                        let len=GetWindowTextW(editor,buf.as_mut_ptr(),buf.len() as i32);
+                        let value=String::from_utf16_lossy(&buf[..len as usize]);
+                        let (op,key)=value.trim().split_once(' ').unwrap_or((value.trim(),""));
+                        if let Err(e)=fdera_core::domain::link(item,op,key.trim()){
+                            MessageBoxW(hwnd,wide(&e.to_string()).as_ptr(),wide("Cannot edit links").as_ptr(),MB_OK);return;
+                        }
+                        refresh(hwnd);
+                    }
+                    STATE.with(|s|{let mut s=s.borrow_mut();s.editing=false;s.correction=None;});
+                    ShowWindow(editor,SW_HIDE);InvalidateRect(hwnd,null(),0);return;
+                }
+                let retry=STATE.with(|s|s.borrow().retry.clone());
+                if let Some(path)=retry{
+                    if matches!(action,Action::Save){
+                        let mut buf=vec![0u16;GetWindowTextLengthW(editor) as usize+1];
+                        let len=GetWindowTextW(editor,buf.as_mut_ptr(),buf.len() as i32);
+                        let Ok(id)=String::from_utf16_lossy(&buf[..len as usize]).trim().parse::<u64>() else{MessageBoxW(hwnd,wide("Expected a numeric run ID").as_ptr(),wide("Fdera").as_ptr(),MB_OK);return;};
+                        report(hwnd,"Fdera · Retry preflight",move||fdera_core::checks::prepare(std::path::Path::new(&path),Some(id)).map(|n|format!("Review request #{n} in Inbox. No retry started.")).unwrap_or_else(|e|e.to_string()));
+                    }
+                    STATE.with(|s|{let mut s=s.borrow_mut();s.editing=false;s.retry=None;});
+                    ShowWindow(editor,SW_HIDE);InvalidateRect(hwnd,null(),0);return;
+                }
+                let creating=STATE.with(|s|s.borrow().new_item.clone());
+                if let Some(path)=creating{
+                    if matches!(action,Action::Save){
+                        let mut buf=vec![0u16;GetWindowTextLengthW(editor) as usize+1];
+                        let len=GetWindowTextW(editor,buf.as_mut_ptr(),buf.len() as i32);
+                        let value=String::from_utf16_lossy(&buf[..len as usize]);
+                        let mut lines=value.lines();
+                        let title=lines.next().unwrap_or("").trim();
+                        let stream=lines.next().unwrap_or("").trim();
+                        let objective=lines.collect::<Vec<_>>().join("\n");
+                        let key=format!("ui-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+                        if let Err(e)=fdera_core::domain::create(std::path::Path::new(&path),&key,"task",stream,title,&objective){
+                            MessageBoxW(hwnd,wide(&e.to_string()).as_ptr(),wide("Cannot create item").as_ptr(),MB_OK);return;
+                        }
+                        refresh(hwnd);
+                    }
+                    STATE.with(|s|{let mut s=s.borrow_mut();s.new_item=None;s.editing=false;});
+                    ShowWindow(editor,SW_HIDE);InvalidateRect(hwnd,null(),0);return;
+                }
                 let instruction_item=STATE.with(|s|s.borrow().instruction_item);
                 if let Some(item)=instruction_item {
                     if matches!(action,Action::Save) {
@@ -839,17 +990,18 @@ mod dashboard {
                         s.scroll = (s.scroll + delta).clamp(0, s.limit);
                         return;
                     }
+                    Action::Provider(i)=>s.provider=if s.provider==Some(i){None}else{Some(i)},
                     Action::Select(path) => {
                         s.selected = path;
-                        s.inbox = false;
+
                         s.dirty = false;
                     }
-                    Action::Board => { s.worktrees = false; s.inbox = false; s.selected = None; s.dirty = false; }
-                    Action::Worktrees => { s.worktrees = true; s.inbox = false; s.selected = None; s.dirty = false; }
+                    Action::Board => { s.worktrees = false; s.inbox = false; s.recent=false; s.dirty = false; }
+                    Action::Worktrees => { s.worktrees = true; s.inbox = false; s.recent=false; s.dirty = false; }
                     Action::Filter(dirty) => s.dirty = dirty,
                     Action::Inbox => {
                         s.inbox = true;
-                        s.selected = None;
+                        s.recent=false;s.worktrees=false;
                     }
                     _ => (),
                 }
@@ -860,7 +1012,9 @@ mod dashboard {
     }
     unsafe extern "system" fn handle(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
         match msg {
+            WM_TIMER if w==77=>{if STATE.with(|s|{let s=s.borrow();s.recent&&!s.editing}){history(hwnd);}}
             WM_CREATE => {
+                SetTimer(hwnd,77,30000,None);
                 let editor = CreateWindowExW(
                     0,
                     wide("EDIT").as_ptr(),
@@ -888,6 +1042,18 @@ mod dashboard {
                 );
                 refresh(hwnd);
             }
+            HISTORY_READY=>{
+                if let Some((rows,issues))=HISTORY.lock().unwrap().take(){
+                    STATE.with(|s|{let mut s=s.borrow_mut();s.loading_history=false;s.history=rows;s.issues=issues;});
+                    InvalidateRect(hwnd,null(),0);
+                }
+            }
+            LOCAL_READY=>{
+                if let Some((data,requests))=LOCAL.lock().unwrap().take(){
+                    STATE.with(|cell|{let mut s=cell.borrow_mut();s.data=data;s.requests=requests;});
+                    InvalidateRect(hwnd,null(),0);
+                }
+            }
             WM_APP => {
                 if let Some((data, board, requests)) = READY.lock().unwrap().take() {
                     STATE.with(|cell| {
@@ -909,7 +1075,7 @@ mod dashboard {
             }
             REPORT_READY => {
                 let result=REPORT.lock().unwrap().take();
-                STATE.with(|s|s.borrow_mut().report_busy=false);
+                STATE.with(|s|s.borrow_mut().report_busy=None);
                 InvalidateRect(hwnd,null(),0);
                 if let Some((title,body))=result {
                     let body=body.chars().take(12000).collect::<String>();
@@ -918,7 +1084,7 @@ mod dashboard {
                 }
             }
             WM_GETMINMAXINFO => {
-                (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 880, y: 570 };
+                (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 880, y: 640 };
             }
             WM_SIZE => {
                 let width = (l & 65535) as i32;

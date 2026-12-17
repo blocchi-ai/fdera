@@ -27,14 +27,16 @@ pub struct Recipe {
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub version:u32,
+    #[serde(default)]pub validation:Option<crate::checks::Validation>,
     #[serde(default)]pub protected_branches:Vec<String>,
     #[serde(default)]pub protected_worktree_names:Vec<String>,
     #[serde(default)]pub deployments:Vec<Recipe>,
 }
-fn name(s:&str)->bool {
+pub(crate) fn name(s:&str)->bool {
     !s.is_empty()&&s.len()<=100&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b))&&!s.starts_with('-')&&!s.contains("..")
 }
 fn validate(p:&Policy)->Result<()>{
+    if let Some(v)=&p.validation{v.validate()?;ensure!(!p.deployments.iter().any(|r|r.workflow_id==v.workflow_id||r.workflow_file==v.workflow_file),"Test workflow cannot be a deployment recipe");}
     ensure!(p.version==1,"Unsupported policy version");
     ensure!(p.protected_branches.len()<=100&&p.protected_worktree_names.len()<=100,"Too many protection entries");
     ensure!(p.protected_branches.iter().all(|s|!s.trim().is_empty()&&s.len()<=200&&!s.contains('\0')),"Invalid protected branch");
@@ -81,7 +83,7 @@ fn load(c:&Connection,common:&str)->Result<Option<Config>>{
         Ok(Config{repository_id,repository,revision,policy})
     }).transpose()
 }
-fn identity(repo:&Path)->Result<(release::Remote,String,String)>{
+pub(crate) fn identity(repo:&Path)->Result<(release::Remote,String,String)>{
     let r=release::remote(repo)?;
     let raw=capture("gh",&["api","--hostname",&r.host,"--method","GET",&format!("repos/{}",r.name)],Some(repo))?;
     let v:Value=serde_json::from_str(&raw)?;
@@ -125,7 +127,8 @@ pub fn protected(repo:&Path,branch:&str,checkout:&Path)->Result<bool>{
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct Preflight {
     pub repository:String,pub repository_id:String,pub policy_revision:i64,
-    pub recipe:Recipe,pub candidate_sha:String,pub blockers:Vec<String>
+    pub recipe:Recipe,pub candidate_sha:String,pub blockers:Vec<String>,
+    #[serde(default)] pub impact:String
 }
 fn check_blockers(recipe:&Recipe,checks:&Value)->Vec<String>{
     let mut blockers=Vec::new();
@@ -138,6 +141,26 @@ fn check_blockers(recipe:&Recipe,checks:&Value)->Vec<String>{
         }
     }
     blockers
+}
+fn diff_summary(v:&Value)->Result<String>{
+    let files=v["files"].as_array().context("No comparison file list")?;
+    let mut migrations=vec![];let mut packages=vec![];
+    for f in files{
+        for p in ["filename","previous_filename"].iter().filter_map(|key|f[*key].as_str()){
+            let s=p.to_lowercase();
+            if s.contains("migration")||s.ends_with(".sql")||s.contains("schema."){migrations.push(p);}
+            if ["package.json","lock.json","cargo.lock","cargo.toml","requirements.txt","pyproject.toml","pnpm-lock.yaml","yarn.lock","go.mod","pom.xml"].iter().any(|x|s.ends_with(x)){packages.push(p);}
+        }
+    }
+    Ok(format!("{} files{} · {} migration/schema hints: {} · {} dependency hints: {}. Filename heuristics only.",files.len(),if files.len()>=300{" (possibly truncated)"}else{""},migrations.len(),migrations.into_iter().take(5).collect::<Vec<_>>().join(", "),packages.len(),packages.into_iter().take(5).collect::<Vec<_>>().join(", ")))
+}
+fn impact(repo:&Path,r:&release::Remote,env:&str,sha:&str)->String{
+    let d=release::deployment(repo,r,env);
+    let Some(base)=d.latest_record_sha else{return "Deployment baseline unavailable; migration and dependency impact unknown.".into()};
+    if d.latest_record_status.as_deref()!=Some("success"){return format!("Latest deployment record {base} has no successful status. Baseline unknown.");}
+    if base==sha{return format!("Latest successful deployment record matches {sha}. Runtime health unknown.")}
+    let changes=release::get(repo,r,&format!("compare/{base}...{sha}")).and_then(|v|diff_summary(&v)).unwrap_or_else(|_|"Comparison unavailable; migration and dependency impact unknown.".into());
+    format!("Latest successful record {base} → {sha}. {changes} Runtime health unknown.")
 }
 fn preflight_with(repo:&Path,r:&release::Remote,id:&str,config:&Config,environment:&str)->Result<Preflight>{
     ensure!(config.repository_id==id&&config.repository==format!("{}/{}",r.host,r.name),"Policy is bound to a different repository; import it explicitly");
@@ -157,7 +180,8 @@ fn preflight_with(repo:&Path,r:&release::Remote,id:&str,config:&Config,environme
     }
     let checks=release::get(repo,r,&format!("commits/{candidate}/check-runs?filter=latest&per_page=100"))?;
     blockers.extend(check_blockers(&recipe,&checks));
-    Ok(Preflight{repository:config.repository.clone(),repository_id:id.into(),policy_revision:config.revision,recipe,candidate_sha:candidate,blockers})
+    let impact=impact(repo,r,environment,&candidate);
+    Ok(Preflight{impact,repository:config.repository.clone(),repository_id:id.into(),policy_revision:config.revision,recipe,candidate_sha:candidate,blockers})
 }
 pub fn preflight(repo:&Path,environment:&str)->Result<Preflight>{
     let repo=crate::repo_root(repo)?;
@@ -180,6 +204,7 @@ fn queue_on(c:&mut Connection,common:&str,repo:&str,p:&Preflight)->Result<i64>{
     let title=format!("Deploy {} · {}",p.recipe.environment,p.recipe.branch);
     let body=format!("Repository: {}\nEnvironment: {}\nBranch: {}\nExact SHA: {}\nWorkflow: {} ({})\nPolicy revision: {}\nConfigured checks passed at preparation. Approval does not execute deployment. Dispatch requires a separate exact-SHA confirmation and explicit human migration/dependency review. Expires in 15 minutes.",
       p.repository,p.recipe.environment,p.recipe.branch,p.candidate_sha,p.recipe.workflow_file,p.recipe.workflow_id,p.policy_revision);
+    let body=format!("{body}\n\nComparison evidence (untrusted): {}",p.impact);
     tx.execute("INSERT INTO requests(kind,repo,title,body) VALUES ('deployment',?,?,?)",params![repo,title,body])?;
     let req=tx.last_insert_rowid();
     tx.execute("INSERT INTO wb_deployments(request_id,common_dir,repository_id,repository,policy_revision,environment,branch,candidate_sha,recipe,correlation_token,expires_at)
@@ -198,11 +223,12 @@ pub struct Deployment {
     pub request_id:i64,pub repo:String,pub environment:String,pub branch:String,pub candidate_sha:String,
     pub approval_state:String,pub dispatch_state:String,pub expires_at:i64,pub run_id:Option<i64>,pub correlation_token:String,
     pub run_status:Option<String>,pub run_conclusion:Option<String>,
+    pub latest_deployment:Option<release::DeploymentEvidence>,pub health:String,
 }
 fn row(c:&Connection,id:i64)->Result<Deployment>{
     Ok(c.query_row("SELECT d.request_id,r.repo,d.environment,d.branch,d.candidate_sha,r.state,d.dispatch_state,d.expires_at,d.run_id,d.run_status,d.run_conclusion,d.correlation_token
       FROM wb_deployments d JOIN requests r ON r.id=d.request_id WHERE d.request_id=?",[id],|r|Ok(Deployment{
-      request_id:r.get(0)?,repo:r.get(1)?,environment:r.get(2)?,branch:r.get(3)?,candidate_sha:r.get(4)?,approval_state:r.get(5)?,dispatch_state:r.get(6)?,expires_at:r.get(7)?,run_id:r.get(8)?,run_status:r.get(9)?,run_conclusion:r.get(10)?,correlation_token:r.get(11)?}))?)
+      request_id:r.get(0)?,repo:r.get(1)?,environment:r.get(2)?,branch:r.get(3)?,candidate_sha:r.get(4)?,approval_state:r.get(5)?,dispatch_state:r.get(6)?,expires_at:r.get(7)?,run_id:r.get(8)?,run_status:r.get(9)?,run_conclusion:r.get(10)?,correlation_token:r.get(11)?,latest_deployment:None,health:"Runtime unknown".into()}))?)
 }
 pub fn status(id:i64)->Result<Deployment>{let c=queue::db()?;schema(&c)?;row(&c,id)}
 fn reserve(c:&mut Connection,id:i64,common:&str,p:&Preflight,confirmed_sha:&str,migration_reviewed:bool)->Result<()>{
@@ -260,14 +286,25 @@ pub fn reconcile(id:i64)->Result<Deployment>{
     };
     let runs=data["workflow_runs"].as_array().context("Workflow runs unavailable")?;
     let expected=format!("fdera-{}-{}",d.correlation_token,d.candidate_sha);
-    let matches=runs.iter().filter(|v|release::field(v,"display_title")==expected&&release::field(v,"head_sha")==d.candidate_sha&&v["id"].as_i64().is_some()&&v["workflow_id"].as_u64()==Some(recipe.workflow_id)).collect::<Vec<_>>();
+    let matches=runs.iter().filter(|v|release::field(v,"event")=="workflow_dispatch"&&release::field(v,"head_branch")==recipe.branch&&release::field(v,"display_title")==expected&&release::field(v,"head_sha")==d.candidate_sha&&v["id"].as_i64().is_some()&&v["workflow_id"].as_u64()==Some(recipe.workflow_id)).collect::<Vec<_>>();
     if matches.len()==1 {
         let run=matches[0];let run_id=run["id"].as_i64().unwrap();
         if let Some(previous)=d.run_id{ensure!(previous==run_id,"Conflicting workflow run identity");}
         c.execute("UPDATE wb_deployments SET dispatch_state='submitted',run_id=?,run_status=?,run_conclusion=?,updated_at=CURRENT_TIMESTAMP WHERE request_id=? AND (run_id IS NULL OR run_id=?)",
           params![run_id,run["status"].as_str(),run["conclusion"].as_str(),id,run_id])?;
     }else if matches.len()>1{anyhow::bail!("Ambiguous workflow run correlation; reconcile manually");}else if d.run_id.is_some(){anyhow::bail!("Previously linked workflow run identity no longer matches");}
-    row(&c,id)
+    let mut result=row(&c,id)?;
+    let evidence=release::deployment(&repo,&r,&result.environment);
+    result.health=if evidence.latest_record_sha.as_deref()==Some(&result.candidate_sha)&&evidence.latest_record_status.as_deref()==Some("success"){
+        "Candidate matches a successful deployment record. Serving SHA and runtime health unverified."
+    }else{"No matching successful latest deployment record confirmed. Runtime unknown."}.into();
+    result.latest_deployment=Some(evidence);
+    Ok(result)
+}
+#[test]fn impact_detects_renames(){
+    let s=diff_summary(&serde_json::json!({"files":[{"filename":"Cargo.lock"},{"filename":"doc","previous_filename":"migrations/a.sql"}]})).unwrap();
+    assert!(s.contains("1 migration")&&s.contains("1 dependency"));
+    assert!(diff_summary(&Value::Null).is_err());
 }
 #[cfg(test)]
 mod tests{
@@ -277,9 +314,9 @@ mod tests{
         c.execute_batch("CREATE TABLE requests(id INTEGER PRIMARY KEY,kind TEXT,repo TEXT,title TEXT,body TEXT,state TEXT DEFAULT 'pending');").unwrap();
         schema(&c).unwrap();
         let r=Recipe{environment:"staging".into(),branch:"staging".into(),workflow_id:42,workflow_file:"deploy.yml".into(),workflow_blob_sha:"a".repeat(40),required_checks:vec![RequiredCheck{name:"CI".into(),app:"github-actions".into()}],reviewed_workflow_contract:true};
-        let p=Policy{version:1,protected_branches:vec![],protected_worktree_names:vec![],deployments:vec![r.clone()]};
+        let p=Policy{validation:None,version:1,protected_branches:vec![],protected_worktree_names:vec![],deployments:vec![r.clone()]};
         store(&mut c,"common","123","github.com/example/repo",&p).unwrap();
-        let f=Preflight{repository:"github.com/example/repo".into(),repository_id:"123".into(),policy_revision:1,recipe:r,candidate_sha:"b".repeat(40),blockers:vec![]};
+        let f=Preflight{impact:String::new(),repository:"github.com/example/repo".into(),repository_id:"123".into(),policy_revision:1,recipe:r,candidate_sha:"b".repeat(40),blockers:vec![]};
         (c,p,f)
     }
     #[test]fn production_and_empty_checks_denied(){

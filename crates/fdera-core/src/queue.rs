@@ -15,6 +15,7 @@ pub struct Request {
     pub created_at: String,
     pub sender: Option<String>,
     pub result: Option<String>,
+    pub deferred: bool,
 }
 
 pub(crate) fn db() -> Result<Connection> {
@@ -35,6 +36,11 @@ pub(crate) fn db() -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS handoffs (
           id INTEGER PRIMARY KEY REFERENCES requests(id), sender TEXT NOT NULL, result TEXT
         );")?;
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS fd_audit(seq INTEGER PRIMARY KEY,request_id INTEGER NOT NULL REFERENCES requests(id),state TEXT NOT NULL,at TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE INDEX IF NOT EXISTS fd_audit_lookup ON fd_audit(request_id,seq);
+    CREATE TABLE IF NOT EXISTS fd_defer(request_id INTEGER PRIMARY KEY REFERENCES requests(id),until INTEGER NOT NULL);
+    CREATE TRIGGER IF NOT EXISTS fd_created AFTER INSERT ON requests BEGIN INSERT INTO fd_audit(request_id,state) VALUES(NEW.id,NEW.state);END;
+    CREATE TRIGGER IF NOT EXISTS fd_decided AFTER UPDATE OF state ON requests WHEN NEW.state!=OLD.state BEGIN INSERT INTO fd_audit(request_id,state) VALUES(NEW.id,NEW.state);END;")?;
     Ok(conn)
 }
 
@@ -49,20 +55,57 @@ pub fn enqueue(kind: &str, target: Option<&str>, repo: &Path, title: &str, body:
 
 pub fn list() -> Result<Vec<Request>> {
     let conn = db()?;
-    let mut stmt = conn.prepare("SELECT id,kind,target,repo,title,body,state,created_at,sender,result
-        FROM requests LEFT JOIN handoffs USING(id) ORDER BY id DESC LIMIT 200")?;
+    crate::checks::expire(&conn)?;
+    let mut stmt = conn.prepare("SELECT id,kind,target,repo,title,body,state,created_at,sender,result,EXISTS(SELECT 1 FROM fd_defer WHERE request_id=requests.id AND until>unixepoch() AND requests.state='pending') AS deferred
+        FROM requests LEFT JOIN handoffs USING(id) ORDER BY deferred,state='pending' DESC,id DESC")?;
     let rows = stmt.query_map([], |r| Ok(Request {
         id:r.get(0)?,kind:r.get(1)?,target:r.get(2)?,repo:r.get(3)?,title:r.get(4)?,
-        body:r.get(5)?,state:r.get(6)?,created_at:r.get(7)?,sender:r.get(8)?,result:r.get(9)?
+        body:r.get(5)?,state:r.get(6)?,created_at:r.get(7)?,sender:r.get(8)?,result:r.get(9)?,deferred:r.get(10)?
     }))?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 pub fn decide(id: i64, approve: bool) -> Result<()> {
     let conn = db()?;
+    crate::checks::expire(&conn)?;
     let state = if approve { "approved" } else { "rejected" };
-    if conn.execute("UPDATE requests SET state=?1 WHERE id=?2 AND state='pending'", params![state,id])? != 1 { bail!("Request is missing or no longer pending"); }
+    if conn.execute("UPDATE requests SET state=?1 WHERE id=?2 AND state='pending' AND NOT(kind='session_question' AND ?1='approved')", params![state,id])? != 1 { bail!("Request is missing or no longer pending"); }
     Ok(())
+}
+
+
+pub fn audit(id:i64)->Result<String>{
+ let c=db()?;
+ let mut q=c.prepare("SELECT at||' UTC  '||state FROM fd_audit WHERE request_id=? ORDER BY seq DESC LIMIT 16")?;
+ let lines=q.query_map([id],|r|r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+ Ok(lines.join("\n"))
+}
+pub fn defer(id:i64)->Result<()>{
+ let c=db()?;
+ if c.execute("INSERT INTO fd_defer(request_id,until) SELECT id,unixepoch()+3600 FROM requests WHERE id=? AND state='pending' AND kind NOT IN ('deployment','validation') ON CONFLICT(request_id) DO UPDATE SET until=excluded.until",[id])?!=1{bail!("Only pending non-deployment requests may be deferred")}
+ c.execute("INSERT INTO fd_audit(request_id,state) VALUES(?,'deferred for one hour')",[id])?;
+ Ok(())
+}
+pub fn decide_batch(ids:&[i64],approve:bool)->Result<()>{
+ let mut c=db()?;batch(&mut c,ids,approve)
+}
+fn batch(c:&mut Connection,ids:&[i64],approve:bool)->Result<()>{
+ if ids.is_empty()||ids.len()>20{bail!("Select 1–20 informational requests")}
+ let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+ for id in ids{
+    if tx.execute("UPDATE requests SET state=? WHERE id=? AND kind='human' AND target IS NULL AND state='pending' AND NOT EXISTS(SELECT 1 FROM handoffs WHERE id=?)",params![if approve{"approved"}else{"rejected"},id,id])?!=1{bail!("Batch cancelled: stale or actionable request")}
+ }
+ tx.commit()?;Ok(())
+}
+#[cfg(test)]mod tests{
+ use super::*;
+ #[test]fn atomic_decisions()->Result<()>{
+    let mut c=Connection::open_in_memory()?;
+    c.execute_batch("CREATE TABLE requests(id INTEGER PRIMARY KEY,kind TEXT,target TEXT,state TEXT);CREATE TABLE handoffs(id INTEGER);INSERT INTO requests VALUES(1,'human',NULL,'pending'),(2,'delegation','claude','pending');")?;
+    assert!(batch(&mut c,&[1,2],true).is_err());
+    batch(&mut c,&[1],false)?;
+    assert!(batch(&mut c,&[1],true).is_err());Ok(())
+ }
 }
 
 fn agent_command(provider: &str) -> Result<Command> {

@@ -6,6 +6,28 @@ use std::path::Path;
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
+        Some("validation-status")=>println!("{}",fdera_core::checks::reconcile(args.next().context("id")?.parse()?)?),
+        Some("validation-request")=>{
+            let path=args.next().context("repository")?;
+            println!("{}",fdera_core::checks::prepare(Path::new(&path),args.next().map(|v|v.parse()).transpose()?)?);
+        }
+        Some("validation-dispatch")=>println!("{}",fdera_core::checks::dispatch(args.next().context("id")?.parse()?,&args.next().context("confirmed sha")?)?),
+        Some("clarify")=>fdera_core::coordination::clarify(args.next().context("id")?.parse()?)?,
+        Some("audit")=>println!("{}",queue::audit(args.next().context("id")?.parse()?)?),
+        Some("defer")=>queue::defer(args.next().context("id")?.parse()?)?,
+        Some("decide-info")=>{
+            let approve=match args.next().as_deref(){Some("approve")=>true,Some("reject")=>false,_=>bail!("Expected approve or reject")};
+            let ids=args.map(|s|s.parse::<i64>()).collect::<std::result::Result<Vec<_>,_>>()?;
+            queue::decide_batch(&ids,approve)?;
+        }
+        Some("group-repo")=>fdera_core::domain::group(Path::new(&args.next().context("repository")?),&args.next().context("group")?)?,
+        Some("new-item")=>{
+            let v=args.collect::<Vec<_>>();if v.len()!=6{bail!("new-item REPO KEY KIND STREAM TITLE OBJECTIVE")}
+            println!("{}",fdera_core::domain::create(Path::new(&v[0]),&v[1],&v[2],&v[3],&v[4],&v[5])?);
+        }
+        Some("item-link")=>fdera_core::domain::link(args.next().context("item")?.parse()?,&args.next().context("relation")?,&args.next().unwrap_or_default())?,
+        Some("resources")=>println!("{}",fdera_core::resources::report(args.next().as_deref())),
+        Some("recent")=>{let (rows,errors)=fdera_core::recent::scan();println!("{}",serde_json::to_string_pretty(&(rows,errors))?);}
         Some("projects") => {
             let paths = args.collect::<Vec<_>>();
             if paths.is_empty() { bail!("Usage: fdera projects <repo> [repo ...]"); }
@@ -90,7 +112,7 @@ fn main() -> Result<()> {
         }
         Some("requests") => println!("{}", serde_json::to_string_pretty(&queue::list()?)?),
         Some("run-request") => queue::run_approved(args.next().context("Missing request ID")?.parse()?)?,
-        Some("help") | Some("--help") | None => println!("Fdera\n  projects <repo> [repo ...]\n  workboard <repo> [repo ...]\n  status [repo-path]\n  mcp <repo-path>\n  handoffs <provider> <repo-path>\n  policy-import <repo> <file>\n  policy-show <repo>\n  deploy-preflight <repo> <environment>\n  deploy-request <repo> <environment>\n  deploy-dispatch <id> <exact-sha> --migration-reviewed\n  deploy-reconcile <id>\n  release-status <repo>\n  cleanup-preview <repo> [repo ...]\n  send-instruction <item-id> <session-id> <instruction>\n  cancel-instruction <command-id>\n  session <provider> <repo-path> <session-key>\n  answer <question-id> <answer>\n  requests\n  run-request <approved-id>"),
+        Some("help") | Some("--help") | None => println!("Fdera\n  validation-status ID\n  validation-request REPO [FAILED_RUN_ID]\n  validation-dispatch ID EXACT_SHA\n  clarify ID\n  audit ID\n  defer ID\n  decide-info approve|reject ID...\n  resources [REPO]\n  recent\n  group-repo REPO NAME\n  new-item REPO KEY KIND STREAM TITLE OBJECTIVE\n  item-link ID parent|depends|unlink-parent|unlink-depends|include|exclude|reset|done|reopen [VALUE]\n  projects <repo> [repo ...]\n  workboard <repo> [repo ...]\n  status [repo-path]\n  mcp <repo-path>\n  handoffs <provider> <repo-path>\n  policy-import <repo> <file>\n  policy-show <repo>\n  deploy-preflight <repo> <environment>\n  deploy-request <repo> <environment>\n  deploy-dispatch <id> <exact-sha> --migration-reviewed\n  deploy-reconcile <id>\n  release-status <repo>\n  cleanup-preview <repo> [repo ...]\n  send-instruction <item-id> <session-id> <instruction>\n  cancel-instruction <command-id>\n  session <provider> <repo-path> <session-key>\n  answer <question-id> <answer>\n  requests\n  run-request <approved-id>"),
         _ => bail!("Unknown command; run fdera --help"),
     }
     Ok(())

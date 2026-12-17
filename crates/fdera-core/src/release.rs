@@ -76,7 +76,7 @@ fn branch(repo:&Path,r:&Remote,name:&str)->BranchEvidence{
     if let Err(e)=result{out.error=Some(e.to_string());}
     out
 }
-fn deployment(repo:&Path,r:&Remote,env:&str)->DeploymentEvidence{
+pub(crate) fn deployment(repo:&Path,r:&Remote,env:&str)->DeploymentEvidence{
     let mut out=DeploymentEvidence{environment:env.into(),latest_record_sha:None,latest_record_status:None,created_at:None,error:None};
     let result=(||->Result<()>{
         let data=get(repo,r,&format!("deployments?environment={env}&per_page=10"))?;
@@ -96,9 +96,11 @@ fn deployment(repo:&Path,r:&Remote,env:&str)->DeploymentEvidence{
 pub fn inspect(repo:&Path)->Result<ReleaseReport>{
     let repo=crate::repo_root(repo)?;
     let r=remote(&repo)?;
-    let branches=["main","staging"].iter().map(|n|branch(&repo,&r,n)).collect();
+    let mut names=std::collections::BTreeSet::from(["main".to_owned(),"staging".to_owned()]);
+    if let Some(cfg)=crate::policy::show(&repo)? {names.extend(cfg.policy.deployments.into_iter().map(|d|d.branch));}
+    let branches=names.iter().map(|n|branch(&repo,&r,n)).collect();
     let deployments=["test","staging","production"].iter().map(|n|deployment(&repo,&r,n)).collect();
-    Ok(ReleaseReport{repository:format!("{}/{}",r.host,r.name),branches,deployments,notice:"Read-only snapshot. Conventional branch/environment names only; verify project configuration. Latest GitHub deployment record is not proof of the currently serving SHA or runtime health. Required checks, migration risks and approval policy have not been verified. No deploy is authorized.".into()})
+    Ok(ReleaseReport{repository:format!("{}/{}",r.host,r.name),branches,deployments,notice:"Read-only snapshot. Main, staging and configured branches. Runtime health unknown. Latest GitHub deployment record is not proof of the currently serving SHA or runtime health. Required checks, migration risks and approval policy have not been verified. No deploy is authorized.".into()})
 }
 impl ReleaseReport{
     pub fn summary(&self)->String{
@@ -132,12 +134,16 @@ fn candidate(tree:&Value,prs:&[Value])->Option<CleanupCandidate>{
         field(p,"headRefOid").eq_ignore_ascii_case(head)&&p["number"].as_u64().is_some())?;
     Some(CleanupCandidate{path:path.into(),branch:branch.into(),head:head.into(),reason:"Clean checkout with exact head SHA of a merged same-repository PR; ownership and protection still require manual review.".into(),merged_pr:p["number"].as_u64()})
 }
+fn worktree_has_extra_files(path:&Path)->Result<bool>{
+    Ok(!capture("git",&["--no-optional-locks","-c","core.fsmonitor=false","status","--porcelain","--untracked-files=normal","--ignored=matching"],Some(path))?.is_empty())
+}
 pub fn cleanup(paths:&[String])->CleanupReport{
     let inventory=projects::inventory(paths);
     let mut report=CleanupReport{candidates:vec![],errors:inventory.errors,notice:"Preview only. Primary checkouts excluded. Candidates are not safe-to-delete decisions. Active/unknown sessions, leases, local protection policies, and unpushed data must be checked separately. No deletion or process/container stop is implemented here.".into()};
     for p in inventory.projects{
         let result=(||->Result<()>{
             let repo=Path::new(&p.path);
+            ensure!(crate::coordination::cleanup_clear(repo)?,"Recent sessions, unfinished assignments, or resource leases block cleanup");
             let remote=remote(repo)?;
             let selector=format!("{}/{}",remote.host,remote.name);
             let raw=capture("gh",&["pr","list","--repo",&selector,"--state","merged","--limit","500","--json","number,headRefName,headRefOid,isCrossRepository"],Some(repo))?;
@@ -145,6 +151,8 @@ pub fn cleanup(paths:&[String])->CleanupReport{
             if prs.len()>=500{report.errors.push(format!("{}: merged PR scan capped at 500",p.path));}
             // Git worktree list returns the primary checkout first.
             for c in p.trees.iter().skip(1).filter_map(|t|candidate(t,&prs)) {
+                let checkout=Path::new(&c.path);
+                if worktree_has_extra_files(checkout)? {report.errors.push(format!("{}: ignored or untracked files present; protected",c.path));continue;}
                 match crate::policy::protected(repo,&c.branch,Path::new(&c.path)) {
                     Ok(false)=>report.candidates.push(c),
                     Ok(true)=>{},
