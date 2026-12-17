@@ -144,7 +144,13 @@ pub fn cleanup(paths:&[String])->CleanupReport{
             let prs:Vec<Value>=serde_json::from_str(&raw)?;
             if prs.len()>=500{report.errors.push(format!("{}: merged PR scan capped at 500",p.path));}
             // Git worktree list returns the primary checkout first.
-            report.candidates.extend(p.trees.iter().skip(1).filter_map(|t|candidate(t,&prs)));
+            for c in p.trees.iter().skip(1).filter_map(|t|candidate(t,&prs)) {
+                match crate::policy::protected(repo,&c.branch,Path::new(&c.path)) {
+                    Ok(false)=>report.candidates.push(c),
+                    Ok(true)=>{},
+                    Err(e)=>report.errors.push(format!("{}: policy unavailable, excluded: {e}",c.path)),
+                }
+            }
             Ok(())
         })();
         if let Err(e)=result{report.errors.push(format!("{}: {e}",p.path));}
