@@ -28,9 +28,9 @@ pub struct ReleaseReport {
     pub deployments: Vec<DeploymentEvidence>,
     pub notice: String,
 }
-struct Remote { host:String, name:String }
-fn field<'a>(v:&'a Value,k:&str)->&'a str {v[k].as_str().unwrap_or("")}
-fn remote(repo:&Path)->Result<Remote>{
+pub(crate) struct Remote { pub host:String, pub name:String }
+pub(crate) fn field<'a>(v:&'a Value,k:&str)->&'a str {v[k].as_str().unwrap_or("")}
+pub(crate) fn remote(repo:&Path)->Result<Remote>{
     let raw=capture("gh",&["repo","view","--json","nameWithOwner,url"],Some(repo))?;
     let v:Value=serde_json::from_str(&raw)?;
     let name=field(&v,"nameWithOwner");
@@ -41,12 +41,12 @@ fn remote(repo:&Path)->Result<Remote>{
     ensure!(valid_part(host) && name.split('/').count()==2 && name.split('/').all(valid_part) && slug==name,"Unexpected GitHub repository identity");
     Ok(Remote{host:host.into(),name:name.into()})
 }
-fn get(repo:&Path,remote:&Remote,endpoint:&str)->Result<Value>{
+pub(crate) fn get(repo:&Path,remote:&Remote,endpoint:&str)->Result<Value>{
     let path=format!("repos/{}/{endpoint}",remote.name);
     let output=capture("gh",&["api","--hostname",&remote.host,"--method","GET",&path],Some(repo))?;
     Ok(serde_json::from_str(&output)?)
 }
-fn sha(s:&str)->bool {s.len()==40 && s.bytes().all(|b|b.is_ascii_hexdigit())}
+pub(crate) fn sha(s:&str)->bool {s.len()==40 && s.bytes().all(|b|b.is_ascii_hexdigit())}
 fn checks(v:&Value,combined:&Value)->Result<(Vec<String>,String)>{
     let rows=v["check_runs"].as_array().context("Missing check runs")?;
     let total=v["total_count"].as_u64().context("Missing check count")?;
