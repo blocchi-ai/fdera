@@ -152,3 +152,21 @@ Use a unique stable key per logical session, and reuse it only for that same log
 Work item details show declared assignments and recent progress separately from observed processes. **Sessions & locks** shows registered sessions and active cooperative leases. The human-only CLI also accepts `fdera answer <question-id> "<answer>"`. The preview does not push messages into arbitrary native sessions or bypass provider permissions; answers are polled. No live deployments are enabled. The existing review and release-preflight buttons remain proposal-only.
 
 All state is local, plaintext SQLite with additive `wb_*` tables. Only trusted local clients should register; same-user clients may modify local state. Never put credentials in session keys, summaries, answers or prompts. See #4, #5, #7 and #8 for remaining integration and hardening work.
+
+## Command & release center (Windows preview)
+
+Open a Work Item and choose **send instruction** to select a registered cooperative session assigned to that item. Enter the session ID and message, then confirm the exact recipient. The message is queued locally; its state changes only when that session calls `poll_instructions`, `acknowledge_instruction`, and `complete_instruction`. Existing provider permissions and project rules still apply. Instructions do not automatically launch tools or inject into a native agent conversation. The work item detail shows recent instruction history, including reported results. A command can be cancelled before acknowledgement with the human-only CLI.
+
+In a selected project, **Release status** fetches current GitHub branch SHAs, check runs and commit statuses, and the newest deployment records for the conventional test/staging/production environment names. These are observations, not approval of required checks or proof of runtime health. Missing data and failed requests remain unknown; the existing **Plan deploy** button still queues a read-only assessment. The report runs off the UI thread and does not perform writes.
+
+**Cleanup preview** lists secondary clean worktrees with a local HEAD exactly matching a merged same-repository PR. Primary, dirty, locked, prunable and conventional protected branches are excluded. Candidates require manual ownership, protection and data-loss review; no resource is stopped or deleted. The selected project scopes the preview, or all saved projects when none is selected. The merged PR scan is capped at 500 and reports a warning at the cap.
+
+CLI (after building fdera-cli):
+```text
+fdera release-status <repo>
+fdera cleanup-preview <repo> [repo ...]
+fdera send-instruction <item-id> <session-id> <instruction>
+fdera cancel-instruction <command-id>
+```
+
+These are additive features using the same local database and project identity as the workboard. No automated deployments, cleanup execution, provider-native push integration, custom environment recipes, or enforcement against unmanaged processes is enabled in this preview. See #4–#7.
