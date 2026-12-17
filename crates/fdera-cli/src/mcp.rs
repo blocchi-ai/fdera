@@ -1,6 +1,6 @@
 //! Minimal MCP JSON-RPC stdio transport. No shell, approval or destructive tools are exposed.
 use anyhow::{anyhow, Result};
-use fdera_core::{discovery, handoffs, queue};
+use fdera_core::{coordination, discovery, handoffs, queue};
 use serde_json::{json, Value};
 use std::{io::{self, BufRead, Write}, path::Path};
 
@@ -67,6 +67,39 @@ pub fn serve(repo: &Path, actor: Option<&str>) -> Result<()> {
         if let Some(reply) = reply { writeln!(stdout,"{reply}")?; stdout.flush()?; }
     }
     Ok(())
+}
+/// Session-scoped MCP transport. No human-only actions are exposed here.
+pub fn serve_session(repo: &Path, provider: &str, key: &str) -> Result<()> {
+    let repo = fdera_core::repo_root(repo)?;
+    let session = coordination::connect(provider, &repo, key)?;
+    let stdin = io::stdin();
+    let mut stdout = io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line=line?;
+        let reply=match serde_json::from_str::<Value>(&line) {
+            Ok(msg)=>handle_session(msg,&repo,&session),
+            Err(_)=>Some(error(Value::Null,-32700,"Parse error")),
+        };
+        if let Some(reply)=reply {writeln!(stdout,"{reply}")?;stdout.flush()?;}
+    }
+    Ok(())
+}
+fn handle_session(msg:Value,repo:&Path,session:&coordination::Session)->Option<Value>{
+    let id=msg.get("id")?.clone();
+    match msg["method"].as_str() {
+        Some("tools/list")=>Some(response(id,json!({"tools":coordination::tools()}))),
+        Some("tools/call")=>{
+            let p=&msg["params"];
+            let empty=json!({});
+            let result=coordination::call(session,p["name"].as_str().unwrap_or(""),p.get("arguments").unwrap_or(&empty));
+            let content=match result {
+                Ok(v)=>json!({"content":[{"type":"text","text":v.to_string()}],"isError":false}),
+                Err(e)=>json!({"content":[{"type":"text","text":e.to_string()}],"isError":true}),
+            };
+            Some(response(id,content))
+        }
+        _=>handle(msg,repo,None)
+    }
 }
 #[cfg(test)]
 mod tests {
