@@ -102,7 +102,6 @@ fn labels(v: &Value) -> String {
         .unwrap_or("Unclassified").to_owned()
 }
 fn pr_status(p: &Value) -> &'static str {
-    if p["isDraft"] == true { return "Draft PR"; }
     if p["mergeStateStatus"] == "DIRTY" { return "Merge conflict"; }
     if p["reviewDecision"] == "CHANGES_REQUESTED" { return "Changes requested"; }
     let checks = p["statusCheckRollup"].as_array();
@@ -110,6 +109,7 @@ fn pr_status(p: &Value) -> &'static str {
     if failed { return "CI failed"; }
     let running = checks.into_iter().flatten().any(|c| ["QUEUED","IN_PROGRESS","PENDING","WAITING","REQUESTED"].contains(&str_field(c,"status")) || str_field(c,"state")=="PENDING");
     if running { return "CI running"; }
+    if p["isDraft"] == true { return "Draft PR"; }
     if p["reviewDecision"] == "REVIEW_REQUIRED" { return "Review required"; }
     if p["mergeStateStatus"] == "CLEAN" && p["reviewDecision"] == "APPROVED" &&
         checks.is_some_and(|c|!c.is_empty() && c.iter().all(|v|str_field(v,"conclusion")=="SUCCESS" || str_field(v,"state")=="SUCCESS")) {
@@ -151,12 +151,16 @@ fn project_items(c: &Connection, project: &projects::Project, processes: &[disco
     let remote: Value = serde_json::from_str(&remote_raw)?;
     let remote_id = remote["id"].as_str().filter(|s|!s.is_empty()).context("GitHub repository identity unavailable")?;
     let remote_name = remote["nameWithOwner"].as_str().context("GitHub repository name unavailable")?;
+    let remote_url = remote["url"].as_str().context("GitHub repository URL unavailable")?;
+    let repo_selector = remote_url.strip_prefix("https://").context("Unsupported GitHub remote URL")?;
+    ensure!(repo_selector.split('/').count()==3 && repo_selector.ends_with(&format!("/{remote_name}")), "Unexpected GitHub repository URL");
     let issue_source = format!("{remote_id}:issues");
     let pr_source = format!("{remote_id}:prs");
-    let (issues, issue_stale) = observation(c,id,&issue_source,gh(path,&["issue","list","--repo",remote_name,"--state","open","--limit","500","--json","number,title,url,labels"]),&mut board.errors)?;
-    let (prs, pr_stale) = observation(c,id,&pr_source,gh(path,&["pr","list","--repo",remote_name,"--state","open","--limit","500","--json","number,title,url,labels,isDraft,isCrossRepository,headRefName,reviewDecision,mergeStateStatus,statusCheckRollup,closingIssuesReferences"]),&mut board.errors)?;
-    if issues.len()>=500 || prs.len()>=500 {board.errors.push(format!("{remote_name}: observation capped at 500 per source; results may be incomplete"));}
-    let stale = issue_stale || pr_stale;
+    let (issues, issue_stale) = observation(c,id,&issue_source,gh(path,&["issue","list","--repo",repo_selector,"--state","open","--limit","500","--json","number,title,url,labels"]),&mut board.errors)?;
+    let (prs, pr_stale) = observation(c,id,&pr_source,gh(path,&["pr","list","--repo",repo_selector,"--state","open","--limit","500","--json","number,title,url,labels,isDraft,isCrossRepository,headRefName,reviewDecision,mergeStateStatus,statusCheckRollup,closingIssuesReferences"]),&mut board.errors)?;
+    let capped=issues.len()>=500 || prs.len()>=500;
+    if capped {board.errors.push(format!("{remote_name}: observation capped at 500 per source; results may be incomplete"));}
+    let stale = issue_stale || pr_stale || capped;
     let mut grouped: BTreeMap<u64,Vec<&Value>> = BTreeMap::new();
     let known: BTreeSet<_> = issues.iter().filter_map(|i|i["number"].as_u64()).collect();
     let repo_url = str_field(&remote,"url").trim_end_matches('/');
@@ -219,18 +223,57 @@ pub fn scan(inventory: &projects::Inventory) -> Board {
     let c=match queue::db().and_then(|c|{schema(&c)?;Ok(c)}) {Ok(c)=>c,Err(e)=>{board.errors.push(e.to_string());return board;}};
     let processes=discovery::processes();
     for project in &inventory.projects {
-        if let Err(e)=project_items(&c,project,&processes,&mut board) {board.errors.push(format!("{}: {e}",project.path));}
+        if let Err(e)=project_items(&c,project,&processes,&mut board) {
+            board.errors.push(format!("{}: {e}; remote correlation unavailable",project.path));
+            // Still expose local branches when GitHub is unavailable. Do not silently reuse another remote's cached artifacts.
+            let local = (|| -> Result<()> {
+                let pid=project_id(&c,&common_dir(Path::new(&project.path))?,&project.path)?;
+                for tree in &project.trees {
+                    let Some(branch)=str_field(tree,"branch").strip_prefix("refs/heads/") else {continue;};
+                    if ["main","master","staging","develop"].contains(&branch) {continue;}
+                    let id=item_id(&c,pid,&format!("local:{branch}"),branch,"Unlinked local work")?;
+                    if board.items.iter().any(|i|i.id==id){continue;}
+                    let (worktrees,observed_agents)=checkout_links(&project.trees,branch,&processes);
+                    board.items.push(Item{id,project:project.path.clone(),title:branch.into(),workstream:"Unlinked local work".into(),stage:"Stale / partial".into(),next_action:"Remote evidence unavailable".into(),artifacts:vec![],worktrees,observed_agents,stale:true});
+                }
+                Ok(())
+            })();
+            if let Err(e)=local {board.errors.push(format!("{}: local workboard: {e}",project.path));}
+        }
     }
     board.items.sort_by_key(|i|(i.project.clone(),i.workstream.clone(),i.title.clone()));
     board
+}
+/// Queue an explicitly scoped, read-only release assessment. This is not authorization to deploy.
+pub fn request_release_plan(project_path: &str, environment: &str, target: &str) -> Result<i64> {
+    ensure!(matches!(environment,"staging"|"production"),"Unsupported environment");
+    ensure!(crate::handoffs::PROVIDERS.contains(&target),"Unsupported recipient");
+    let mut c=queue::db()?; schema(&c)?;
+    let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let pid:i64=tx.query_row("SELECT id FROM wb_projects WHERE path=?", [project_path],|r|r.get(0)).context("Project has not been observed")?;
+    let id=item_id(&tx,pid,&format!("release-plan:{environment}"),&format!("Release assessment: {environment}"),"Release engineering")?;
+    let canonical=Path::new(project_path).canonicalize()?;
+    let repo=canonical.to_str().context("Non-UTF8 repo path")?;
+    #[cfg(windows)]
+    let repo=repo.strip_prefix(r"\\?\").unwrap_or(repo);
+    let existing:Option<i64>=tx.query_row("SELECT r.id FROM requests r JOIN wb_request_context c ON c.request_id=r.id WHERE c.work_item_id=? AND c.intent='release_plan' AND r.target=? AND r.state IN ('pending','approved','acknowledged') LIMIT 1",params![id,target],|r|r.get(0)).optional()?;
+    if let Some(existing)=existing{return Ok(existing);}
+    let title=format!("Plan deploy: {environment} (read-only)");
+    let body=format!("Prepare a read-only release preflight for {environment}. Inspect the project's configured release rules, candidate branch and exact commit SHA, required checks, migration risk, dependencies, open approvals and currently deployed SHA. Return evidence and a proposed deployment plan. Do not merge, deploy, modify files, run migrations or dispatch workflows. This request is NOT authorization to deploy.");
+    tx.execute("INSERT INTO requests(kind,target,repo,title,body) VALUES ('handoff',?,?,?,?)",params![target,repo,title,body])?;
+    let request=tx.last_insert_rowid();
+    tx.execute("INSERT INTO handoffs(id,sender) VALUES (?, 'human')",[request])?;
+    tx.execute("INSERT INTO wb_request_context(request_id,work_item_id,intent) VALUES (?,?,'release_plan')",params![request,id])?;
+    tx.commit()?;
+    Ok(request)
 }
 /// Queue a review request; approval and delivery use existing handoff flow. Never runs code.
 pub fn request_review(item: i64, target: &str) -> Result<i64> {
     ensure!(crate::handoffs::PROVIDERS.contains(&target),"Unsupported recipient");
     let mut c=queue::db()?; schema(&c)?;
-    let tx=c.transaction()?;
+    let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let (path,title,key):(String,String,String)=tx.query_row("SELECT p.path,i.title,i.item_key FROM wb_items i JOIN wb_projects p ON p.id=i.project_id WHERE i.id=?", [item],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).context("Unknown work item")?;
-    let canonical=crate::repo_root(Path::new(&path))?;
+    let canonical=Path::new(&path).canonicalize()?;
     let repo=canonical.to_str().context("Non-UTF8 repo path")?;
     #[cfg(windows)]
     let repo=repo.strip_prefix(r"\\?\").unwrap_or(repo);
