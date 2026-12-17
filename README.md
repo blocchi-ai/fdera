@@ -170,3 +170,11 @@ fdera cancel-instruction <command-id>
 ```
 
 These are additive features using the same local database and project identity as the workboard. No automated deployments, cleanup execution, provider-native push integration, custom environment recipes, or enforcement against unmanaged processes is enabled in this preview. See #4–#7.
+
+## Local project policies & guarded deployment preview
+
+Import a human-reviewed local policy file, starting with [the disabled-by-default example](docs/project-policy.example.json). See [the policy and workflow contract](docs/project-policy.md) before enabling a recipe.
+
+The Windows dashboard's Plan deploy action now offers a configured Test/Staging deployment request or the existing read-only agent assessment. The configured path requires a pinned workflow blob, explicitly configured required checks, exact candidate SHA, a pending Inbox request and a separate dispatch confirmation after reviewing migrations/dependencies. Reopen a submitted item to reconcile workflow evidence. Production remains disabled. No MCP tool can dispatch.
+
+The policy also adds exact branch and worktree-name exclusions to Cleanup preview. It does not yet enforce rules against unmanaged agents or stop/delete anything. A workflow may be dispatched only after explicit configuration and human action. The workflow itself must enforce the expected SHA and fixed environment before side effects. See the contract for limitations; submission or successful workflow completion is not proof of deployment health.
