@@ -142,6 +142,15 @@ fn checkout_links(trees: &[Value], branch: &str, processes: &[discovery::Process
     }
     (paths,agents.into_iter().collect())
 }
+fn linked_issue_numbers(pr: &Value, known: &BTreeSet<u64>, repo_url: &str) -> BTreeSet<u64> {
+    pr["closingIssuesReferences"].as_array().into_iter().flatten()
+        .filter_map(|issue| {
+            let n = issue["number"].as_u64()?;
+            // URL equality is deliberate: #123 in another repository is not the same item.
+            (known.contains(&n) && !repo_url.is_empty() &&
+                str_field(issue,"url") == format!("{repo_url}/issues/{n}")).then_some(n)
+        }).collect()
+}
 fn project_items(c: &Connection, project: &projects::Project, processes: &[discovery::Process], board: &mut Board) -> Result<()> {
     let path = Path::new(&project.path);
     let id = project_id(c,&common_dir(path)?,&project.path)?;
@@ -167,13 +176,9 @@ fn project_items(c: &Connection, project: &projects::Project, processes: &[disco
     let mut linked = BTreeSet::new();
     let mut associated_branches = BTreeSet::new();
     for pr in &prs {
-        for issue in pr["closingIssuesReferences"].as_array().into_iter().flatten() {
-            let Some(n)=issue["number"].as_u64() else {continue;};
-            // URL equality is deliberate: #123 in another repository is not the same item.
-            if known.contains(&n) && !repo_url.is_empty() && str_field(issue,"url")==format!("{repo_url}/issues/{n}") {
-                grouped.entry(n).or_default().push(pr);
-                if let Some(prn)=pr["number"].as_u64(){linked.insert(prn);}
-            }
+        for n in linked_issue_numbers(pr,&known,repo_url) {
+            grouped.entry(n).or_default().push(pr);
+            if let Some(prn)=pr["number"].as_u64(){linked.insert(prn);}
         }
         if pr["isCrossRepository"]==false {associated_branches.insert(str_field(pr,"headRefName"));}
     }
@@ -301,6 +306,21 @@ mod tests {
         assert_eq!(a,item_id(&c,p,"issue:1","Renamed","CRM").unwrap());
         assert_ne!(a,item_id(&c,q,"issue:1","B","CRM").unwrap());
         assert_eq!(c.query_row("SELECT count(*) FROM requests",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    }
+    #[test] fn explicit_links_are_scoped_and_deduplicated(){
+        let repo="https://github.com/example/one";
+        let known=BTreeSet::from([1,2]);
+        let pr=json!({"closingIssuesReferences":[
+            {"number":1,"url":"https://github.com/example/one/issues/1"},
+            {"number":1,"url":"https://github.com/example/one/issues/1"},
+            {"number":2,"url":"https://github.com/example/two/issues/2"},
+            {"number":2,"url":"https://github.com/example/one/issues/2"},
+            {"number":3,"url":"https://github.com/example/one/issues/3"}]});
+        assert_eq!(linked_issue_numbers(&pr,&known,repo),BTreeSet::from([1,2]));
+        assert!(linked_issue_numbers(&pr,&known,"https://github.com/example/three").is_empty());
+    }
+    #[test] fn draft_does_not_hide_failure(){
+        assert_eq!(pr_status(&json!({"isDraft":true,"statusCheckRollup":[{"conclusion":"FAILURE"}]})),"CI failed");
     }
     #[test] fn missing_checks_are_not_green(){
         assert_eq!(pr_status(&json!({"mergeStateStatus":"CLEAN","reviewDecision":"APPROVED"})),"Open PR");
