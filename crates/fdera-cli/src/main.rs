@@ -24,6 +24,17 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&discovery::snapshot(repo.as_deref().map(Path::new)))?);
         }
         Some("mcp") => { let repo = args.next().context("Usage: fdera mcp <repo-path>")?; mcp::serve(Path::new(&repo), None)?; }
+        Some("session") => {
+            let provider=args.next().context("Missing provider")?;
+            let repo=args.next().context("Missing repository")?;
+            let key=args.next().context("Missing unique session key")?;
+            mcp::serve_session(Path::new(&repo),&provider,&key)?;
+        }
+        Some("answer") => {
+            let id=args.next().context("Missing request ID")?.parse()?;
+            let answer=args.next().context("Missing answer")?;
+            fdera_core::coordination::answer(id,&answer)?;
+        }
         Some("handoffs") => {
             let actor = args.next().context("Missing provider")?;
             let repo = args.next().context("Missing repository")?;
@@ -31,7 +42,7 @@ fn main() -> Result<()> {
         }
         Some("requests") => println!("{}", serde_json::to_string_pretty(&queue::list()?)?),
         Some("run-request") => queue::run_approved(args.next().context("Missing request ID")?.parse()?)?,
-        Some("help") | Some("--help") | None => println!("Fdera\n  projects <repo> [repo ...]\n  workboard <repo> [repo ...]\n  status [repo-path]\n  mcp <repo-path>\n  handoffs <provider> <repo-path>\n  requests\n  run-request <approved-id>"),
+        Some("help") | Some("--help") | None => println!("Fdera\n  projects <repo> [repo ...]\n  workboard <repo> [repo ...]\n  status [repo-path]\n  mcp <repo-path>\n  handoffs <provider> <repo-path>\n  session <provider> <repo-path> <session-key>\n  answer <question-id> <answer>\n  requests\n  run-request <approved-id>"),
         _ => bail!("Unknown command; run fdera --help"),
     }
     Ok(())
