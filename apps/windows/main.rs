@@ -12,7 +12,7 @@ fn main() {
 
 #[cfg(windows)]
 mod dashboard {
-    use fdera_core::{coordination, projects, queue, release, workboard};
+    use fdera_core::{coordination, policy, projects, queue, release, workboard};
     use std::{
         cell::RefCell,
         ptr::{null, null_mut},
@@ -579,6 +579,20 @@ mod dashboard {
                 MessageBoxW(hwnd, wide(&detail).as_ptr(), wide("Fdera").as_ptr(), MB_OK);
             }
             Action::ReleasePlan(path) => {
+                let choice=MessageBoxW(hwnd,wide("Yes: prepare a configured Test/Staging deployment request. No: ask an agent for a read-only release plan. Cancel: do nothing. No deployment occurs in this step.").as_ptr(),wide("Fdera · Deploy request").as_ptr(),MB_YESNOCANCEL | MB_DEFBUTTON3);
+                if choice==IDYES {
+                    let env=MessageBoxW(hwnd,wide("Yes: Staging. No: Test. Cancel: do nothing. A reviewed local policy is required.").as_ptr(),wide("Fdera · Environment").as_ptr(),MB_YESNOCANCEL | MB_DEFBUTTON3);
+                    if env==IDYES||env==IDNO {
+                        let environment=if env==IDYES {"staging"}else{"test"};
+                        report(hwnd,"Fdera · Deployment preflight",move || {
+                            policy::prepare(std::path::Path::new(&path),environment)
+                                .map(|id|format!("Request #{id} prepared. Open Inbox to review the exact SHA, workflow and policy. Approval alone does not dispatch."))
+                                .unwrap_or_else(|e|format!("Deployment request blocked: {e}"))
+                        });
+                    }
+                    return;
+                }
+                if choice!=IDNO{return;}
                 let question=format!("Project: {path}\nRequest a READ-ONLY release preflight. No deployment, merge or migration will be executed.\n\nYes: staging. No: production. Cancel: do nothing.");
                 let choice=MessageBoxW(hwnd,wide(&question).as_ptr(),wide("Fdera · Plan deploy").as_ptr(),MB_YESNOCANCEL | MB_DEFBUTTON3);
                 if choice == IDYES || choice == IDNO {
@@ -636,6 +650,30 @@ mod dashboard {
                 }
             }
             Action::Review(id) => {
+                let deployment=STATE.with(|cell|cell.borrow().requests.iter().any(|r|r.id==id&&r.kind=="deployment"));
+                if deployment {
+                    match policy::status(id) {
+                        Ok(d) if d.approval_state=="approved"&&d.dispatch_state=="not_dispatched"=>{
+                            let message=format!("Request #{}\nRepository: {}\nEnvironment: {}\nBranch: {}\nExact candidate SHA: {}\n\nHave you reviewed migrations and dependencies for this exact commit, and do you authorize dispatch? Checks, policy and SHA will be revalidated. This triggers a real configured GitHub workflow. Cancel leaves it unchanged.",d.request_id,d.repo,d.environment,d.branch,d.candidate_sha);
+                            if MessageBoxW(hwnd,wide(&message).as_ptr(),wide("Fdera · Confirm workflow dispatch").as_ptr(),MB_OKCANCEL|MB_DEFBUTTON2|MB_ICONWARNING)==IDOK {
+                                report(hwnd,"Fdera · Workflow dispatch",move || {
+                                    policy::dispatch(id,&d.candidate_sha,true).and_then(|v|Ok(serde_json::to_string_pretty(&v)?))
+                                        .unwrap_or_else(|e|format!("Dispatch blocked or outcome unknown: {e}"))
+                                });
+                            }
+                            return;
+                        }
+                        Ok(d) if matches!(d.dispatch_state.as_str(),"dispatching"|"submitted"|"unknown")=>{
+                            report(hwnd,"Fdera · Workflow reconciliation",move || {
+                                policy::reconcile(id).and_then(|v|Ok(serde_json::to_string_pretty(&v)?))
+                                    .unwrap_or_else(|e|format!("Reconciliation unavailable: {e}"))
+                            });
+                            return;
+                        }
+                        Err(e)=>{MessageBoxW(hwnd,wide(&e.to_string()).as_ptr(),wide("Fdera · Deployment unavailable").as_ptr(),MB_OK);return;}
+                        _=>{}
+                    }
+                }
                 let question = STATE.with(|cell| {
                     let state = cell.borrow();
                     state.requests.iter().find(|r| r.id == id).map(|r| {
@@ -876,6 +914,7 @@ mod dashboard {
                 if let Some((title,body))=result {
                     let body=body.chars().take(12000).collect::<String>();
                     MessageBoxW(hwnd,wide(&body).as_ptr(),wide(&title).as_ptr(),MB_OK);
+                    refresh(hwnd);
                 }
             }
             WM_GETMINMAXINFO => {
