@@ -118,3 +118,13 @@ in Fdera. After approval the recipient polls `list_handoffs`, claims with
 polls the same list for results. Tasks and results are plaintext in Fdera's SQLite
 database. Treat them as untrusted. Keep provider permissions enabled.
 With Node 24 for the test harness only, run `node --test scripts/handoffs.test.mjs` from the repository root for an isolated test.
+
+## Work board (Windows preview)
+
+The native Windows dashboard opens in Work board. Add local Git checkout paths in Edit projects. Select a project or All Work board, or switch to All worktrees / Inbox. The board reads open GitHub issues and PRs, uses explicit closing-issue links (scoped by repository), matches same-repository PR head branches to local worktrees, and shows process-to-checkout evidence where available. Labels beginning with `area:`, `team:`, or `component:` identify workstreams; other items are Unclassified. Unlinked local branches are listed separately. A process count is not an agent assignment.
+
+Click a work item to view its evidence and optionally queue a read-only review for Claude or Codex. On a selected project, **Plan deploy** creates a read-only staging or production release assessment. Both use the existing approval inbox and polling MCP handoff protocol: approve the request, then the selected provider must poll and claim it. No deploy, migration, merge or automatic permission approval is performed.
+
+CLI: `fdera workboard <repo> [repo ...]` prints the shared board DTO as JSON.
+
+The preview creates additive SQLite `wb_*` tables in the existing database. It does not replace requests or handoffs. Stable item IDs and last successful issue/PR observations persist per local clone and remote identity. On source failure, cached data is labeled stale if the remote identity can still be resolved; otherwise local-only evidence is displayed. Open-issue/PR observations are capped at 500 each, with a partial warning at the cap. Closed/merged/released history, explicit session assignments, custom workstreams, full persistent artifact links, automated replies, protected deployment recipes and resource locks are follow-up work (#2–#7). No complete delivery or deployment state is inferred. Native and core compilation must pass Windows CI before merging. See #1 and the proposed domain design in PR #8.
