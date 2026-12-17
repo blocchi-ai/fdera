@@ -54,6 +54,7 @@ mod dashboard {
         Board,
         Worktrees,
         WorkItem(i64),
+        Coordination,
         ReleasePlan(String),
         Review(i64),
         Edit,
@@ -213,9 +214,11 @@ mod dashboard {
             );
             hit(state, 14, y, 194, 40, action);
         }
-        c.text(28, 254, 160, 12, DIM, true, "PROJECTS");
+        c.text(30, 250, 166, 15, WHITE, true, "Sessions & locks");
+        hit(state, 14, 239, 194, 40, Action::Coordination);
+        c.text(28, 301, 160, 12, DIM, true, "PROJECTS");
         for (i, p) in state.data.projects.iter().enumerate() {
-            let y = 283 + i as i32 * 43;
+            let y = 330 + i as i32 * 43;
             if y > height - 115 {
                 break;
             }
@@ -537,6 +540,10 @@ mod dashboard {
         let editor = GetDlgItem(hwnd, 1);
         match action {
             Action::Refresh => refresh(hwnd),
+            Action::Coordination => {
+                let info=coordination::overview().unwrap_or_else(|e|e.to_string());
+                MessageBoxW(hwnd,wide(&info).as_ptr(),wide("Fdera · Sessions & locks").as_ptr(),MB_OK);
+            }
             Action::Details(detail) => {
                 MessageBoxW(hwnd, wide(&detail).as_ptr(), wide("Fdera").as_ptr(), MB_OK);
             }
