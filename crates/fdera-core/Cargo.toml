@@ -1,0 +1,14 @@
+[package]
+name = "fdera-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sysinfo = "0.33"
+rusqlite = { version = "0.32", features = ["bundled"] }
+dirs = "6"
+wait-timeout = "0.2"

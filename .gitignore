@@ -1,0 +1,12 @@
+/target/
+node_modules/
+dist/
+**/src-tauri/gen/
+.env
+.env.*
+!.env.example
+*.sqlite3*
+*.log
+.DS_Store
+.vscode/
+.idea/

@@ -1,0 +1,81 @@
+use anyhow::{bail, Context, Result};
+use rusqlite::{params, Connection};
+use serde::Serialize;
+use std::{path::{Path, PathBuf}, process::{Command, Stdio}, time::Duration};
+
+#[derive(Debug, Serialize)]
+pub struct Request {
+    pub id: i64,
+    pub kind: String,
+    pub target: Option<String>,
+    pub repo: String,
+    pub title: String,
+    pub body: String,
+    pub state: String,
+    pub created_at: String,
+}
+
+fn db() -> Result<Connection> {
+    let dir = dirs::data_local_dir().context("No local data directory")?.join("Fdera");
+    std::fs::create_dir_all(&dir)?;
+    let conn = Connection::open(dir.join("state.sqlite3"))?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.execute_batch("PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS requests (
+          id INTEGER PRIMARY KEY, kind TEXT NOT NULL, target TEXT, repo TEXT NOT NULL,
+          title TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );")?;
+    Ok(conn)
+}
+
+pub fn enqueue(kind: &str, target: Option<&str>, repo: &Path, title: &str, body: &str) -> Result<i64> {
+    if !matches!((kind, target), ("human", None) | ("delegation", Some("claude" | "codex"))) { bail!("Unsupported request type or provider"); }
+    if title.trim().is_empty() || title.len() > 200 || body.trim().is_empty() || body.len() > 32_000 { bail!("Invalid title or body length"); }
+    let root = crate::repo_root(repo)?;
+    let conn = db()?;
+    conn.execute("INSERT INTO requests(kind,target,repo,title,body) VALUES (?1,?2,?3,?4,?5)", params![kind,target,root.to_string_lossy(),title,body])?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn list() -> Result<Vec<Request>> {
+    let conn = db()?;
+    let mut stmt = conn.prepare("SELECT id,kind,target,repo,title,body,state,created_at FROM requests ORDER BY id DESC LIMIT 200")?;
+    let rows = stmt.query_map([], |r| Ok(Request { id:r.get(0)?,kind:r.get(1)?,target:r.get(2)?,repo:r.get(3)?,title:r.get(4)?,body:r.get(5)?,state:r.get(6)?,created_at:r.get(7)? }))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn decide(id: i64, approve: bool) -> Result<()> {
+    let conn = db()?;
+    let state = if approve { "approved" } else { "rejected" };
+    if conn.execute("UPDATE requests SET state=?1 WHERE id=?2 AND state='pending'", params![state,id])? != 1 { bail!("Request is missing or no longer pending"); }
+    Ok(())
+}
+
+fn agent_command(provider: &str) -> Result<Command> {
+    let key = match provider { "claude" => "FDERA_CLAUDE_BIN", "codex" => "FDERA_CODEX_BIN", _ => bail!("Unknown provider") };
+    if let Some(path) = std::env::var_os(key) {
+        let path = PathBuf::from(path).canonicalize()?;
+        if cfg!(windows) && path.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("exe")) != Some(true) { bail!("Use a native .exe, not a batch shim"); }
+        return Ok(Command::new(path));
+    }
+    Ok(crate::command(provider))
+}
+
+/// Deliberately available only from the human-operated CLI. MCP cannot approve or execute.
+/// Uses a new session with the provider's ordinary permissions, never bypass flags.
+pub fn run_approved(id: i64) -> Result<()> {
+    let conn = db()?;
+    let (provider, repo, title, body): (String,String,String,String) = conn.query_row(
+        "SELECT target,repo,title,body FROM requests WHERE id=?1 AND kind='delegation' AND state='approved'", [id],
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).context("No approved delegation with that ID")?;
+    let repo = crate::repo_root(Path::new(&repo))?;
+    let mut cmd = agent_command(&provider)?;
+    let prompt = format!("Fdera approved task: {title}\n\n{body}\n\nFollow the repository's instructions and do not bypass permissions.");
+    if provider == "claude" { cmd.args(["-p", &prompt]); } else { cmd.args(["exec", "--sandbox", "read-only", &prompt]); }
+    if conn.execute("UPDATE requests SET state='running' WHERE id=?1 AND state='approved'", [id])? != 1 { bail!("Request was already claimed"); }
+    let result = cmd.current_dir(repo).stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit()).status();
+    let state = match &result { Ok(s) if s.success() => "completed", _ => "failed" };
+    conn.execute("UPDATE requests SET state=?1 WHERE id=?2 AND state='running'", params![state,id])?;
+    if result?.success() { Ok(()) } else { bail!("Provider failed; see terminal output") }
+}
