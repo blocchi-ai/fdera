@@ -1,3 +1,4 @@
+pub mod workboard;
 pub mod projects;
 pub mod handoffs;
 pub mod discovery;
