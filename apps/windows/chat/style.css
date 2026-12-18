@@ -146,6 +146,12 @@ article {
   overflow-wrap: anywhere;
   user-select: text;
 }
+article:has(+ article.same) {
+  margin-bottom: 6px;
+}
+article.same {
+  border-radius: 16px;
+}
 article small {
   margin-bottom: 6px;
   font-weight: 600;

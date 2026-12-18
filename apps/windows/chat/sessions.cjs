@@ -146,6 +146,10 @@ function parse(lines, id) {
       continue
     }
     if (e.sessionId === id && e.cwd && !e.isSidechain) cwd ??= e.cwd
+    // Claude also logs request copies (api-request-blob) that repeat
+    // earlier messages; only real conversation records are shown.
+    if (e.type && !['user', 'assistant', 'response_item'].includes(e.type))
+      continue
     let m = e.type === 'response_item' ? e.payload : e.message
     if (
       !m ||

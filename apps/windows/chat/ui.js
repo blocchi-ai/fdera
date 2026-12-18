@@ -105,7 +105,7 @@ $('archive').onclick = async () => {
       action + ' “' + r.title + '”?',
       archived
         ? 'This returns it to Sessions.'
-        : 'This hides it from Sessions and Master queue, including future activity. Restore it from Sessions → Archived. It does not stop the agent or delete messages.',
+        : 'This hides it from Sessions and Master queue until it has new activity. Restore it from Sessions → Archived. It does not stop the agent or delete messages.',
       { confirm: action },
     ))
   )
@@ -324,10 +324,15 @@ async function draw(keep = false) {
     r.cwd = h.cwd
     controls(r)
     box.replaceChildren()
+    let previous
     for (const m of h.messages) {
-      const a = make('article', '', m.role)
+      // Consecutive messages from one speaker share a single name label.
+      const same = previous === m.role
+      previous = m.role
+      const a = make('article', '', m.role + (same ? ' same' : ''))
       a.append(messageBody(m.body))
-      a.prepend(make('small', m.role === 'user' ? 'You' : r.provider))
+      if (!same)
+        a.prepend(make('small', m.role === 'user' ? 'You' : r.provider))
       if (
         m.role === 'assistant' &&
         !$('back').hidden &&

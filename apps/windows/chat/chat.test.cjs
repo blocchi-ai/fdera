@@ -377,3 +377,14 @@ test('Claude Code weekly limit fills in what Claude Desktop hides', () => {
   codeReading({ at: now - 1, five_hour: { used: 99, reset: null } }, now, meters)
   assert.equal(meters.get('5-hour limit').left, 63)
 })
+test('Claude request copies are not shown as repeated messages', () => {
+  const lines = [
+    { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Tests written.' }] } },
+    { type: 'api-request-blob', hash: 'x', message: { role: 'assistant', content: [{ type: 'text', text: 'Tests written.' }] } },
+    { type: 'user', message: { role: 'user', content: 'ok' } },
+  ].map(JSON.stringify)
+  assert.deepEqual(parse(lines, id).messages, [
+    { role: 'assistant', body: 'Tests written.' },
+    { role: 'user', body: 'ok' },
+  ])
+})
