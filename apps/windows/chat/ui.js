@@ -59,7 +59,7 @@ function inProject(r) {
 const archive = archiveSet(localStorage)
 let archived = false,
   provider = ''
-const inArchive = (r) => archive.has(r.key)
+const inArchive = (r) => archive.has(r.key, r.time)
 function candidates(source = provider) {
   const q = $('filter').value.toLowerCase()
   const matches = rows.filter(
@@ -113,7 +113,7 @@ $('archive').onclick = async () => {
   try {
     const before = candidates(),
       i = before.indexOf(r)
-    archive.change(r.key, !archived)
+    archive.change(r.key, !archived, r.time)
     reviewed.delete(r.key)
     const after = candidates()
     choose((after[i] || after[0])?.key)

@@ -101,6 +101,19 @@ test('Archive persists by provider, restores and protects questions', () => {
   b.change('claude:' + id, false)
   assert(!archiveSet(storage).has('claude:' + id))
 })
+test('Archived sessions return when they have new activity', () => {
+  const { archiveSet } = require('./queue.js')
+  const db = new Map([['fdera.archived.v1', JSON.stringify(['chatgpt:' + id])]])
+  const storage = { getItem: (k) => db.get(k), setItem: (k, v) => db.set(k, v) }
+  const a = archiveSet(storage, 1000)
+  assert(a.has('chatgpt:' + id, 900))
+  assert(!a.has('chatgpt:' + id, 1001))
+  a.change('codex:' + id, true, 500)
+  const b = archiveSet(storage, 9999)
+  assert(b.has('codex:' + id, 500))
+  assert(!b.has('codex:' + id, 501))
+  assert(b.has('chatgpt:' + id, 1000))
+})
 test('Antigravity requires a known storage type before launch', () => {
   const row = { provider: 'Antigravity', id, preview: 'Example' }
   assert.equal(history(row).messages[0].body, row.preview)

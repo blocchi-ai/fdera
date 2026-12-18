@@ -46,20 +46,32 @@ function queueRows(rows, reviewed) {
     })
   return urgent.concat(recent)
 }
-function archiveSet(storage) {
-  const id = 'fdera.archived.v1'
-  const saved = new Set(JSON.parse(storage.getItem(id) || '[]'))
+// Archived sessions remember their last activity time; new activity after
+// archiving brings them back to the queue.
+function archiveSet(storage, now = Date.now()) {
+  const id = 'fdera.archived.v2'
+  let saved = {}
+  try {
+    saved = JSON.parse(storage.getItem(id) || 'null') || {}
+  } catch {}
+  if (!storage.getItem(id)) {
+    // v1 kept keys only: treat them as archived as of the upgrade.
+    try {
+      for (const key of JSON.parse(storage.getItem('fdera.archived.v1') || '[]'))
+        if (typeof key === 'string') saved[key] = now
+    } catch {}
+  }
   return {
-    has: (key) => saved.has(key),
-    change(key, hide) {
+    has: (key, time = 0) =>
+      Number.isFinite(saved[key]) && !(time > saved[key]),
+    change(key, hide, time = now) {
       if (!/^(claude|antigravity|agy|chatgpt|codex):/.test(key))
         throw Error('Only provider sessions can be archived')
-      const next = new Set(saved)
-      if (hide) next.add(key)
-      else next.delete(key)
-      storage.setItem(id, JSON.stringify([...next]))
-      if (hide) saved.add(key)
-      else saved.delete(key)
+      const next = { ...saved }
+      if (hide) next[key] = Number.isFinite(time) ? time : now
+      else delete next[key]
+      storage.setItem(id, JSON.stringify(next))
+      saved = next
     },
   }
 }
