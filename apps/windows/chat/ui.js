@@ -470,6 +470,14 @@ chat.listen((event, k, data) => {
     updateModels(k)
     return
   }
+  if (event === 'rooms') {
+    updateRooms(k)
+    return
+  }
+  if (event === 'projects') {
+    updateProjects(k)
+    return
+  }
   if (event === 'worktrees') {
     updateWorktrees(k)
     return

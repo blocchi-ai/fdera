@@ -7,6 +7,7 @@ const agents = ['Claude', 'Codex', 'Antigravity']
 function hidePages() {
   $('worktrees').hidden = true
   $('report').hidden = true
+  $('room').hidden = true
 }
 function updateWorktrees(next) {
   inventory = next || { projects: [], errors: [] }

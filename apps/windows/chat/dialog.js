@@ -44,7 +44,9 @@ const dialogs = (() => {
       document.body.append(el)
       open = { el, resolve }
       el.showModal()
-      ;(cancel ? actions.firstChild : yes).focus()
+      ;(body?.querySelector('[autofocus]') ||
+        (cancel ? actions.firstChild : yes)
+      ).focus()
     })
   }
   return {

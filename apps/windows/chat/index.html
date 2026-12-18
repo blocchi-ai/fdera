@@ -19,6 +19,7 @@
         </div>
         <span id="updated"></span><button id="query">↻ Refresh usage</button>
       </div>
+      <div id="rooms"></div>
       <div id="capacity"></div>
       <div class="legend">
         Remaining capacity · Lowest window controls routing · 10% reserve ·
@@ -99,6 +100,35 @@
       </div>
       <div id="trees"></div>
     </section>
+    <section id="room" class="page" hidden>
+      <div class="bar">
+        <div>
+          <small id="roomScope" class="crumb"></small>
+          <h1 id="roomName"></h1>
+        </div>
+        <span id="roomState" class="pill"></span>
+        <button id="roomPlan">Create plan</button
+        ><button id="roomStart" class="accent">Start agents</button
+        ><button id="roomDelete">Delete</button
+        ><button id="roomClose">Close</button>
+      </div>
+      <div class="roomgrid">
+        <div id="roomAgents"></div>
+        <div class="roomchat">
+          <div id="roomThread"></div>
+          <div class="roomcompose">
+            <textarea
+              id="roomNote"
+              rows="2"
+              maxlength="4000"
+              placeholder="Add a note or answer the agents’ questions. Notes go to the coordinator in the next plan."
+              aria-label="Note to the room"
+            ></textarea
+            ><button id="roomSend">Add note</button>
+          </div>
+        </div>
+      </div>
+    </section>
     <section id="report" class="page" hidden>
       <div class="bar">
         <div>
@@ -174,5 +204,6 @@
     <script src="ui.js"></script>
     <script src="control.js"></script>
     <script src="worktrees.js"></script>
+    <script src="rooms.js"></script>
   </body>
 </html>

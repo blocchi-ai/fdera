@@ -572,7 +572,106 @@ async function submit(exe, row, task, model = '') {
   if (typeof answer !== 'string' || !answer.trim()) throw Error('No result')
   return answer.slice(0, 5000)
 }
+const sessionPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+// Headless room agents. Read-only by default; "edits" is an explicit opt-in
+// that lets the agent change files but never auto-approves commands.
+function agentArgs(provider, model, { edits = false, session, resume = false } = {}) {
+  const chosen = modelArgs(provider, model)
+  if (!sessionPattern.test(session || '') && (resume || provider === 'Claude'))
+    throw Error('Invalid session')
+  if (provider === 'Claude')
+    return [
+      ...chosen,
+      ...(resume ? ['--resume', session] : ['--session-id', session]),
+      '--print',
+      '--output-format',
+      'json',
+      '--permission-mode',
+      edits ? 'acceptEdits' : 'default',
+      '--disable-slash-commands',
+    ]
+  if (provider === 'Codex')
+    return [
+      'exec',
+      ...chosen,
+      '--sandbox',
+      edits ? 'workspace-write' : 'read-only',
+      ...(resume ? ['resume'] : []),
+      '--json',
+      '--skip-git-repo-check',
+      ...(resume ? [session] : []),
+      '-',
+    ]
+  if (provider === 'Antigravity')
+    return [
+      ...chosen,
+      ...(resume ? ['--conversation', session] : []),
+      '--input-format',
+      'stream-json',
+      '--sandbox',
+      // agy ignores --mode when slash commands are disabled, so edit rooms
+      // keep the mode and rely on Fdera's fixed prompt prefix instead.
+      ...(edits ? ['--mode', 'accept-edits'] : ['--disable-slash-commands']),
+      '--output-format',
+      'stream-json',
+    ]
+  throw Error('Unsupported agent')
+}
+// Session id announced by a starting agent: Codex thread.started, agy init.
+function sessionFrom(provider, line) {
+  try {
+    const e = JSON.parse(line)
+    const id =
+      provider === 'Codex'
+        ? e.type === 'thread.started' && e.thread_id
+        : provider === 'Antigravity'
+          ? e.conversation_id || e.result?.conversation_id
+          : e.session_id
+    return sessionPattern.test(id || '') ? id : null
+  } catch {
+    return null
+  }
+}
+async function startAgent(exe, provider, cwd, prompt, options = {}, onSession) {
+  const session =
+    provider === 'Claude' && !options.resume
+      ? require('node:crypto').randomUUID()
+      : options.session
+  const args = agentArgs(provider, options.model, { ...options, session })
+  let found = provider === 'Claude' || options.resume ? session : null
+  if (found) onSession?.(found)
+  const pending = run(exe, args, {
+    ...opts,
+    cwd,
+    timeout: 900000,
+    maxBuffer: 16 * 1024 * 1024,
+  })
+  let buffer = ''
+  pending.child.stdout.on('data', (chunk) => {
+    if (found) return
+    buffer += chunk
+    const lines = buffer.split('\n')
+    buffer = lines.pop()
+    for (const line of lines) {
+      const id = sessionFrom(provider, line)
+      if (id) {
+        found = id
+        onSession?.(id)
+        break
+      }
+    }
+  })
+  pending.child.stdin.on('error', () => {})
+  pending.child.stdin.end(wire(provider, prompt))
+  const { stdout } = await pending
+  const answer = resultText(provider, stdout)
+  if (typeof answer !== 'string' || !answer.trim()) throw Error('No result')
+  return { session: found, report: answer.slice(0, 8000) }
+}
 module.exports = {
+  agentArgs,
+  sessionFrom,
+  startAgent,
   wire,
   checkModel,
   modelArgs,

@@ -909,3 +909,187 @@ dialog.modal textarea {
   margin-top: 10px;
   line-height: 1.5;
 }
+/* Rooms */
+#rooms {
+  margin: 14px 0 6px;
+}
+#rooms > .bar {
+  align-items: flex-start;
+}
+#rooms h2 {
+  margin: 0 0 2px;
+}
+#rooms > .bar small {
+  color: #9eafbd;
+}
+#rooms > .bar button {
+  margin-left: auto;
+  flex: none;
+}
+.roomlist {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+.roomcard {
+  --tone: #6c7a86;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  text-align: left;
+  padding: 12px 14px;
+  border-left: 3px solid var(--tone);
+}
+.roomcard small {
+  color: #9eafbd;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.roomcard .state,
+.roomagentcard .state,
+.pill {
+  color: var(--tone, #9eafbd);
+  font-weight: 600;
+}
+:is(.roomcard, .roomagentcard, .pill).working {
+  --tone: #ffc471;
+}
+:is(.roomcard, .roomagentcard, .pill).problem {
+  --tone: #ff8d8d;
+}
+:is(.roomcard, .roomagentcard, .pill).done {
+  --tone: #6be6c3;
+}
+#room .bar {
+  gap: 8px;
+}
+#roomState {
+  margin-left: auto;
+  font-size: 13px;
+}
+#room button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.roomgrid {
+  display: grid;
+  grid-template-columns: minmax(220px, 300px) 1fr;
+  gap: 20px;
+  margin-top: 18px;
+  align-items: start;
+}
+#roomAgents h2 {
+  margin: 0 0 10px;
+  font-size: 15px;
+}
+.roomagentcard {
+  --tone: #4a5660;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 12px 14px;
+  margin-bottom: 10px;
+  background: #191e24;
+  border: 1px solid #2c373e;
+  border-left: 3px solid var(--tone);
+  border-radius: 12px;
+}
+.roomagentcard.lead {
+  --tone: #b59cff;
+}
+.roomagentcard small {
+  color: #9eafbd;
+}
+.roomagentcard p {
+  margin: 6px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: #c3d0db;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.roomagentcard .link {
+  align-self: flex-start;
+  margin-top: 6px;
+}
+.roomchat {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+#roomThread {
+  max-height: calc(100vh - 260px);
+  min-height: 200px;
+  overflow: auto;
+  padding-right: 6px;
+  scrollbar-width: thin;
+}
+#roomThread article.notice {
+  background: #2a2020;
+}
+.roomcompose {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+  margin-top: 8px;
+}
+.roomcompose textarea {
+  flex: 1;
+  font: inherit;
+  color: inherit;
+  background: #11161b;
+  border: 1px solid #333c43;
+  border-radius: 10px;
+  padding: 9px;
+}
+.roomform input:not([type='checkbox']),
+.roomform select:not(.model) {
+  width: 100%;
+  font: inherit;
+  color: inherit;
+  background: #11161b;
+  border: 1px solid #333c43;
+  border-radius: 8px;
+  padding: 8px 9px;
+  box-sizing: border-box;
+}
+.roomform textarea {
+  margin-top: 0;
+}
+.roomagent {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.roomagent .step {
+  width: 140px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 4px;
+  cursor: pointer;
+}
+.roomagent input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: #6be6c3;
+}
+.roomagents {
+  display: grid;
+  gap: 6px;
+}
+.roomagent select.model {
+  flex: 1;
+  margin: 0;
+}
+dialog.modal:has(.roomform) {
+  width: min(620px, 94vw);
+}

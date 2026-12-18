@@ -732,6 +732,7 @@ mod dashboard {
                 match panel::show(hwnd,&key,scope){
                     Ok(())=>{
                         STATE.with(|s|{let mut s=s.borrow_mut();s.chat=Some(key);s.recent=false;push_worktrees(&s);});
+                        panel::post(serde_json::json!(["projects", saved()]));
                         if trees{refresh(hwnd);}
                     }
                     Err(e)=>{

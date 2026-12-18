@@ -388,3 +388,68 @@ test('Claude request copies are not shown as repeated messages', () => {
     { role: 'user', body: 'ok' },
   ])
 })
+test('Room agents start read-only unless edits are opted in', () => {
+  const c = require('./coordinator.cjs')
+  const s = '00000000-0000-4000-8000-0000000000aa'
+  const claude = c.agentArgs('Claude', 'opus', { session: s })
+  assert.deepEqual(claude.slice(0, 4), ['--model', 'opus', '--session-id', s])
+  assert.equal(claude[claude.indexOf('--permission-mode') + 1], 'default')
+  assert.equal(
+    c.agentArgs('Claude', '', { session: s, edits: true, resume: true }).join(' ').includes('--resume ' + s + ' ') &&
+      c.agentArgs('Claude', '', { session: s, edits: true })[c.agentArgs('Claude', '', { session: s, edits: true }).indexOf('--permission-mode') + 1],
+    'acceptEdits',
+  )
+  assert.throws(() => c.agentArgs('Claude', '', {}))
+  const codex = c.agentArgs('Codex', 'gpt-x')
+  assert.deepEqual(codex.slice(0, 5), ['exec', '-m', 'gpt-x', '--sandbox', 'read-only'])
+  assert.deepEqual(c.agentArgs('Codex', '', { edits: true, resume: true, session: s }).slice(1, 6), [
+    '--sandbox', 'workspace-write', 'resume', '--json', '--skip-git-repo-check',
+  ])
+  assert(c.agentArgs('Antigravity', '').includes('--disable-slash-commands'))
+  assert(!c.agentArgs('Antigravity', '').includes('--dangerously-skip-permissions'))
+  assert.deepEqual(c.agentArgs('Antigravity', '', { edits: true }).slice(3, 5), ['--mode', 'accept-edits'])
+  assert.throws(() => c.agentArgs('Codex', '', { resume: true, session: 'x;rm' }))
+  assert.throws(() => c.agentArgs('ChatGPT', ''))
+})
+test('Room agents announce their new session id', () => {
+  const { sessionFrom } = require('./coordinator.cjs')
+  const s = '2f7e2228-cda3-4553-a32d-e17fab7fddf3'
+  assert.equal(sessionFrom('Codex', JSON.stringify({ type: 'thread.started', thread_id: s })), s)
+  assert.equal(sessionFrom('Antigravity', JSON.stringify({ event: 'init', conversation_id: s })), s)
+  assert.equal(sessionFrom('Codex', JSON.stringify({ type: 'thread.started', thread_id: '../x' })), null)
+  assert.equal(sessionFrom('Codex', 'not json'), null)
+})
+test('Rooms validate input, plan per agent and keep notes in the thread', () => {
+  const r = require('./rooms.cjs')
+  const { checkModel } = require('./coordinator.cjs')
+  const project = require('node:os').tmpdir()
+  const base = { name: 'Launch', project, lead: 'Claude', agents: [{ provider: 'Claude' }, { provider: 'Codex', model: 'gpt-x' }], brief: 'Ship it' }
+  assert.throws(() => r.create({ ...base, name: '' }, checkModel))
+  assert.throws(() => r.create({ ...base, project: 'C:/missing/nowhere' }, checkModel))
+  assert.throws(() => r.create({ ...base, agents: [{ provider: 'ChatGPT' }] }, checkModel))
+  assert.throws(() => r.create({ ...base, agents: [{ provider: 'Codex', model: 'a b' }] }, checkModel))
+  assert.throws(() => r.create({ ...base, edits: 'yes' }, checkModel))
+  const room = r.create(base, checkModel, 5)
+  assert.equal(room.edits, false)
+  const slots = r.pool(room, (p) => (p === 'Codex' ? 40 : null))
+  assert.deepEqual(slots.map((s) => [s.key, s.status, s.left]), [['slot:0', 'new', null], ['slot:1', 'new', 40]])
+  assert.equal(slots[1].title, 'Codex (gpt-x) · new session')
+  r.applyPlan(room, { summary: 'Split', tasks: [{ key: 'slot:1', task: 'Check deploy' }] }, 6)
+  assert.deepEqual(room.tasks, [{ slot: 1, provider: 'Codex', task: 'Check deploy', state: 'Proposed' }])
+  assert.equal(room.state, 'Plan ready')
+  r.note(room, 'Use LinkedIn first', 7)
+  assert.throws(() => r.note(room, '   '))
+  assert(r.goal(room).includes('- Use LinkedIn first'))
+  assert(r.goal(room).includes('Previous plan summary:\nSplit'))
+  room.agents[1].session = '00000000-0000-4000-8000-0000000000bb'
+  assert.equal(r.sessionKey(room.agents[1]), 'codex:00000000-0000-4000-8000-0000000000bb')
+  assert.equal(r.pool(room)[1].status, 'idle')
+  room.tasks[0].report = 'Deploy is live'
+  assert.deepEqual(r.reports(room), ['Codex (gpt-x) reported:\nDeploy is live'])
+  assert(r.prompt(room, room.tasks[0]).includes('read-only'))
+  const file = require('node:path').join(project, 'fdera-rooms-test-' + process.pid + '.json')
+  r.save([room], file)
+  assert.equal(r.load(file)[0].name, 'Launch')
+  require('node:fs').unlinkSync(file)
+  assert.deepEqual(r.load(file), [])
+})

@@ -29,6 +29,7 @@ window.chat = {
   models: (refresh) =>
     window.ipc.postMessage(JSON.stringify(['models', 0, !!refresh])),
   cleanup: (options) => request('cleanup', options),
+  room: (value) => request('room', value),
   decide: (token, ok) =>
     window.ipc.postMessage(JSON.stringify(['decision', token, ok])),
   close: () => window.ipc.postMessage('["close",0]'),

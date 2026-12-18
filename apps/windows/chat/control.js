@@ -353,6 +353,8 @@ async function includeReport(key, body) {
   el?.querySelector('textarea:last-child')?.focus()
 }
 function showControl() {
+  currentRoom = null
+  $('back').textContent = '← Plan'
   hidePages()
   visible = false
   $('control').hidden = false
@@ -366,6 +368,7 @@ function showControl() {
   renderCapacity()
   renderTeam()
   renderPlan()
+  renderRoomStrip()
   if (Date.now() - checked > 60000) query()
 }
 setInterval(() => {
