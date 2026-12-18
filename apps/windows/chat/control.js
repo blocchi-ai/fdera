@@ -258,8 +258,18 @@ function renderCapacity() {
     if (left !== null) {
       for (const w of rec.windows) {
         const line = make('div', '', 'bar window')
+        const age = w.seen ? Date.now() - w.seen : 0
         line.append(
-          make('span', w.label),
+          make(
+            'span',
+            w.label +
+              (age > 900000
+                ? ' · as of ' +
+                  (age < 3600000
+                    ? Math.round(age / 60000) + 'm ago'
+                    : Math.round(age / 3600000) + 'h ago')
+                : ''),
+          ),
           make('span', Math.floor(w.left) + '%'),
         )
         const track = make('div', '', 'track ' + tone(w.left))

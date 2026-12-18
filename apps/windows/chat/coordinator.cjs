@@ -238,19 +238,59 @@ function desktopReading(samples, now = Date.now(), meters = recentMeters) {
       seen: now,
     })
   }
-  const windows = [...meters.values()].filter((w) => now - w.seen < 900000)
+  // Weekly figures move slowly, so a Claude Code reading stays usable for
+  // longer; any reading is dropped once its reset passes.
+  const windows = [...meters.values()].filter(
+    (w) =>
+      now - w.seen < (w.label === '5 hours' ? 900000 : 6 * 3600000) &&
+      !(w.reset && w.reset <= now),
+  )
   if (!windows.length) return
   const partial = !['Weekly', '5 hours'].every((name) =>
     windows.some((w) => w.label === name),
   )
+  const sources = new Set(windows.map((w) => w.source || 'Claude Desktop'))
   return {
     windows,
     partial,
-    at: Math.min(...windows.map((w) => w.seen)),
-    source: partial ? 'Desktop · partial' : 'Claude Desktop',
+    at: Math.max(...windows.map((w) => w.seen)),
+    source: partial
+      ? [...sources].join(' + ') + ' · partial'
+      : [...sources].join(' + '),
   }
 }
+// Limits recorded by claude-limits.cjs, Claude Code's statusLine command.
+function codeReading(record, now = Date.now(), meters = recentMeters) {
+  if (!Number.isFinite(record?.at) || record.at > now + 60000) return
+  for (const [key, label, name] of [
+    ['five_hour', '5-hour limit', '5 hours'],
+    ['seven_day', 'Weekly · all models', 'Weekly'],
+  ]) {
+    const limit = record[key]
+    if (!percent(limit?.used)) continue
+    const known = meters.get(label)
+    if (known && known.seen >= record.at) continue
+    meters.set(label, {
+      label: name,
+      left: 100 - limit.used,
+      reset: Number.isFinite(limit.reset) ? limit.reset : null,
+      seen: record.at,
+      source: 'Claude Code',
+    })
+  }
+}
+function recordedLimits() {
+  try {
+    return JSON.parse(
+      fs.readFileSync(
+        path.join(require('node:os').homedir(), '.fdera', 'claude-limits.json'),
+        'utf8',
+      ),
+    )
+  } catch {}
+}
 async function claudeUsage() {
+  codeReading(recordedLimits())
   const helper = path.join(
     path.dirname(
       process.env.FDERA_CLI_BIN ||
@@ -539,7 +579,7 @@ module.exports = {
   listModels,
   agModels,
   leads,
-  claudeReset,desktopReading,
+  claudeReset,desktopReading,codeReading,
   claudeUsage,
   workerArgs,
   plannerArgs,

@@ -209,7 +209,9 @@ test('Claude Desktop usage meters are converted to remaining and expire', () => 
   )
   assert.equal(both.partial, false)
   assert.equal(both.windows[1].left, 89)
-  assert.equal(desktopReading([], now + 1000000, cache), undefined)
+  const later = desktopReading([], now + 1000000, cache)
+  assert.deepEqual(later.windows.map((w) => w.label), ['Weekly'])
+  assert.equal(desktopReading([], now + 7 * 3600000, cache), undefined)
 })
 test('Only identified CLI sessions can receive direct tasks', () => {
   const { workerArgs, plannerArgs, resultText } = require('./coordinator.cjs')
@@ -316,4 +318,49 @@ test('Claude Desktop current usage wording is read with its reset time', () => {
   assert.equal(new Date(short.reset).getHours(), 15)
   assert.equal(r.windows.find((w) => w.label === 'Weekly').left, 82)
   assert.equal(r.partial, false)
+})
+test('Claude Code status line records only the limit figures', () => {
+  const l = require('./claude-limits.cjs')
+  const input = {
+    model: { display_name: 'Opus' },
+    workspace: { current_dir: 'C:/secret' },
+    rate_limits: {
+      five_hour: { used_percentage: 34, resets_at: 1797000000 },
+      seven_day: { used_percentage: 12.5, resets_at: '2026-12-20T07:00:00Z' },
+    },
+  }
+  const r = l.extract(input, 5)
+  assert.deepEqual(r, {
+    at: 5,
+    five_hour: { used: 34, reset: 1797000000000 },
+    seven_day: { used: 12.5, reset: Date.parse('2026-12-20T07:00:00Z') },
+  })
+  assert.equal(JSON.stringify(r).includes('secret'), false)
+  assert.equal(l.line(input, r), 'Opus · 5h 34% · week 13%')
+  assert.equal(l.extract({ rate_limits: { five_hour: { used_percentage: 140 } } }), null)
+  assert.equal(l.extract(null), null)
+})
+test('Claude Code weekly limit fills in what Claude Desktop hides', () => {
+  const { desktopReading, codeReading } = require('./coordinator.cjs')
+  const now = new Date(2026, 11, 18, 13, 0).getTime()
+  const meters = new Map()
+  codeReading(
+    { at: now - 2 * 3600000, five_hour: { used: 50, reset: now + 3600000 }, seven_day: { used: 20, reset: now + 86400000 } },
+    now,
+    meters,
+  )
+  const r = desktopReading([{ usage: 'Usage: 37% of 5-hour limit, Resets at 3:10 PM' }], now, meters)
+  assert.equal(r.partial, false)
+  assert.equal(r.windows.find((w) => w.label === '5 hours').left, 63)
+  assert.equal(r.windows.find((w) => w.label === 'Weekly').left, 80)
+  assert.equal(r.at, now)
+  assert.equal(r.source, 'Claude Desktop + Claude Code')
+  // Stale after six hours, or once its reset passes.
+  assert.equal(desktopReading([], now + 7 * 3600000, meters), undefined)
+  const late = new Map()
+  codeReading({ at: now, seven_day: { used: 20, reset: now + 1000 } }, now, late)
+  assert.equal(desktopReading([], now + 2000, late), undefined)
+  // An older file never replaces a newer reading.
+  codeReading({ at: now - 1, five_hour: { used: 99, reset: null } }, now, meters)
+  assert.equal(meters.get('5-hour limit').left, 63)
 })
