@@ -405,7 +405,11 @@ test('Room agents start read-only unless edits are opted in', () => {
   assert.deepEqual(c.agentArgs('Codex', '', { edits: true, resume: true, session: s }).slice(1, 6), [
     '--sandbox', 'workspace-write', 'resume', '--json', '--skip-git-repo-check',
   ])
-  assert(c.agentArgs('Antigravity', '').includes('--disable-slash-commands'))
+  // agy ignores --mode when slash commands are disabled, so never combine them.
+  for (const args of [c.agentArgs('Antigravity', ''), c.agentArgs('Antigravity', '', { edits: true }), c.plannerArgs('Antigravity'), c.workerArgs({ provider: 'Antigravity', kind: 'cli', id: s })])
+    assert(!args.includes('--disable-slash-commands') && args.includes('--mode') && args.includes('--sandbox'))
+  assert.equal(c.agentArgs('Antigravity', '')[c.agentArgs('Antigravity', '').indexOf('--mode') + 1], 'plan')
+  assert.equal(c.workerArgs({ provider: 'Antigravity', kind: 'cli', id: s })[c.workerArgs({ provider: 'Antigravity', kind: 'cli', id: s }).indexOf('--mode') + 1], 'plan')
   assert(!c.agentArgs('Antigravity', '').includes('--dangerously-skip-permissions'))
   assert.deepEqual(c.agentArgs('Antigravity', '', { edits: true }).slice(3, 5), ['--mode', 'accept-edits'])
   assert.throws(() => c.agentArgs('Codex', '', { resume: true, session: 'x;rm' }))

@@ -473,6 +473,24 @@ $('clearTeam').onclick = () => {
 }
 $('plan').onclick = async () => {
   const state = workspace()
+  // Without a team there is nothing to send to: say so, and offer a room,
+  // which starts new sessions for the brief instead.
+  if (!state.team.size) {
+    if (
+      await dialogs.ask(
+        'No sessions selected',
+        'The Coordinator sends assignments to sessions you tick in Session team. To have the coordinator start new agent sessions for this brief, create a room instead.',
+        { confirm: 'Create a room' },
+      )
+    )
+      newRoomDialog()
+    return
+  }
+  if (!state.goal.trim()) {
+    dialogs.notify('Write a task brief', 'Describe what the team should accomplish before planning.')
+    $('brief').focus()
+    return
+  }
   try {
     const workers = [...state.team].map((key) => {
       const r = rows.find((r) => r.key === key)

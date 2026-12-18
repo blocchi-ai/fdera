@@ -391,10 +391,11 @@ function plannerArgs(lead, model) {
       ...chosen,
       '--input-format',
       'stream-json',
+      // agy ignores --mode while slash commands are disabled, so plan mode
+      // goes without that flag. Fdera's prompts start with fixed text.
       '--mode',
       'plan',
       '--sandbox',
-      '--disable-slash-commands',
       '--output-format',
       'stream-json',
       '--json-schema',
@@ -543,9 +544,10 @@ function workerArgs(row, model) {
       '--input-format',
       'stream-json',
       '--sandbox',
+      // agy ignores --mode while slash commands are disabled, so plan mode
+      // goes without that flag. Fdera's prompts start with fixed text.
       '--mode',
       'plan',
-      '--disable-slash-commands',
       '--output-format',
       'stream-json',
     ]
@@ -609,9 +611,11 @@ function agentArgs(provider, model, { edits = false, session, resume = false } =
       '--input-format',
       'stream-json',
       '--sandbox',
-      // agy ignores --mode when slash commands are disabled, so edit rooms
-      // keep the mode and rely on Fdera's fixed prompt prefix instead.
-      ...(edits ? ['--mode', 'accept-edits'] : ['--disable-slash-commands']),
+      // agy ignores --mode while slash commands are disabled, so the flag is
+      // left out. Read-only rooms use plan mode. Room prompts start with
+      // fixed text, so they never begin with a slash command.
+      '--mode',
+      edits ? 'accept-edits' : 'plan',
       '--output-format',
       'stream-json',
     ]
