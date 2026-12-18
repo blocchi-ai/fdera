@@ -6,9 +6,29 @@ const manualReadings = {}
 // Model choice per provider. Empty means the provider's own default.
 let modelLists = {}
 const modelPattern = /^[A-Za-z0-9][A-Za-z0-9._:\-\[\]\/]{0,79}$/
+const effortNames = ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
+const effortLabel = { none: 'None', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', ultra: 'Ultra', persistent: 'Persistent' }
+// A choice is "model", "model@effort" or "@effort"; empty parts mean the default.
+function splitChoice(choice = '') {
+  const at = choice.lastIndexOf('@')
+  return at < 0 ? [choice, ''] : [choice.slice(0, at), choice.slice(at + 1)]
+}
+function validChoice(choice) {
+  const [model, effort] = splitChoice(choice)
+  return (!model || modelPattern.test(model)) && (!effort || effortNames.includes(effort)) && !!(model || effort)
+}
 function modelFor(name) {
   const value = localStorage.getItem('fdera.model.' + name) || ''
-  return modelPattern.test(value) ? value : ''
+  return validChoice(value) ? value : ''
+}
+// Short label for a choice, e.g. "Opus (latest) · High".
+function choiceLabel(name, choice) {
+  const [model, effort] = splitChoice(choice)
+  const list = modelLists[name] || []
+  const family = list.find((m) => m.id === model || Object.values(m.variants || {}).includes(model))
+  const variant = family && Object.entries(family.variants || {}).find(([, id]) => id === model)?.[0]
+  const e = effort || variant
+  return (family?.name || model || 'Default model') + (e ? ' · ' + (effortLabel[e] || e) : '')
 }
 function setModel(name, value) {
   if (value) localStorage.setItem('fdera.model.' + name, value)
@@ -19,32 +39,56 @@ function updateModels(next) {
   if (!$('control').hidden) renderCapacity()
   refreshModelPickers()
 }
-// Builds a model <select> for a provider. onPick receives the chosen id ('' = default).
+// Model and effort pickers for a provider. onPick receives the new choice.
 function modelPicker(name, value, onPick) {
+  const wrap = make('span', '', 'modelpick')
+  const list = modelLists[name] || []
+  let [model, effort] = splitChoice(value)
+  // Antigravity variants carry the effort in the model id.
+  let family = list.find((m) => m.id === model || Object.values(m.variants || {}).includes(model))
+  if (family?.variants) {
+    effort = Object.entries(family.variants).find(([, id]) => id === model)?.[0] || effort
+    model = family.id
+  }
   const select = make('select', '', 'model')
   select.setAttribute('aria-label', name + ' model')
-  const list = modelLists[name] || []
   const fallback = list.find((m) => m.default)
-  select.append(
-    new Option(
-      fallback ? 'Default · ' + fallback.name : 'Default model',
-      '',
-    ),
-  )
+  select.append(new Option(fallback ? 'Default · ' + fallback.name : 'Default model', ''))
   for (const m of list) select.append(new Option(m.name, m.id))
-  if (value && !list.some((m) => m.id === value))
-    select.append(new Option(value + ' (custom)', value))
+  if (model && !list.some((m) => m.id === model))
+    select.append(new Option(model + ' (custom)', model))
   select.append(new Option('Custom model…', '__custom'))
-  if (name === 'Codex' && !modelLists.Codex)
-    select.title = 'Checking available Codex models…'
-  select.value = value
+  if (name === 'Codex' && !modelLists.Codex) select.title = 'Checking available Codex models…'
+  select.value = model
+  const levels = family?.efforts?.length
+    ? family.efforts
+    : !model && fallback?.efforts?.length
+      ? fallback.efforts
+      : ['low', 'medium', 'high', 'xhigh', 'max']
+  const effortSelect = make('select', '', 'model effort')
+  effortSelect.setAttribute('aria-label', name + ' effort')
+  const base = family?.defaultEffort || (!model && fallback?.defaultEffort)
+  effortSelect.append(new Option(base ? 'Effort · default (' + (effortLabel[base] || base) + ')' : 'Effort · default', ''))
+  for (const e of levels) effortSelect.append(new Option(effortLabel[e] || e, e))
+  if (effort && !levels.includes(effort)) effortSelect.append(new Option(effortLabel[effort] || effort, effort))
+  effortSelect.value = effort
+  const compose = (m, e) => {
+    const fam = list.find((x) => x.id === m)
+    if (fam?.variants) return e && fam.variants[e] ? fam.variants[e] : m
+    return m + (e ? '@' + e : '')
+  }
+  effortSelect.onchange = () => onPick(compose(model, effortSelect.value))
   select.onchange = () => {
-    if (select.value !== '__custom') return onPick(select.value)
-    // Inline entry, so it also works inside the clean-up dialog.
+    if (select.value !== '__custom') {
+      const fam = list.find((x) => x.id === select.value)
+      const keep = fam?.variants ? (fam.variants[effort] ? effort : '') : effort
+      return onPick(compose(select.value, keep))
+    }
+    // Inline entry, so it also works inside dialogs.
     const box = make('span', '', 'custommodel')
     const input = make('input')
     input.placeholder = name === 'Codex' ? 'e.g. gpt-6.3-astra' : 'Exact model name'
-    input.value = value
+    input.value = model
     input.setAttribute('aria-label', name + ' model name')
     const use = make('button', 'Use')
     use.type = 'button'
@@ -58,7 +102,7 @@ function modelPicker(name, value, onPick) {
         input.reportValidity()
         return
       }
-      onPick(typed)
+      onPick(compose(typed, effort))
     }
     use.onclick = apply
     input.onkeydown = (e) => {
@@ -75,10 +119,11 @@ function modelPicker(name, value, onPick) {
     input.oninput = () => input.setCustomValidity('')
     cancel.onclick = () => onPick(value)
     box.append(input, use, cancel)
-    select.replaceWith(box)
+    wrap.replaceWith(box)
     input.focus()
   }
-  return select
+  wrap.append(select, effortSelect)
+  return wrap
 }
 function refreshModelPickers() {
   for (const hook of modelHooks) hook()

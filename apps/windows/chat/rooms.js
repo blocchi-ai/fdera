@@ -1,17 +1,22 @@
-// Rooms: a coordinator plans a goal across agents, Fdera starts their
-// sessions after you approve, and every plan, report and note stays in one
-// thread. Service side: rooms.cjs and the "room" op in service.cjs.
+// Rooms: a coordinator plans a goal across agents with roles, Fdera starts
+// their sessions after you review the plan, and every plan, report and note
+// stays in one thread. Service side: rooms.cjs and the "room" op.
 let roomList = [],
   projectList = [],
-  currentRoom = null
+  currentRoom = null,
+  roomRoles = { project: '', roles: [], antigravity: null },
+  watching = null
 const roomAgentNames = ['Claude', 'Codex', 'Antigravity']
 const roomBase = (p) => p.split(/[\\/]/).filter(Boolean).pop() || p
 const roomTime = (t) =>
-  new Date(t).toLocaleString(undefined, {
-    weekday: 'short',
-    hour: 'numeric',
-    minute: '2-digit',
-  })
+  new Date(t).toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' })
+const busyState = (s) => /^(Queued|Waiting|Starting|Continuing|Working)/.test(s || '')
+function stateTone(s) {
+  if (busyState(s)) return 'working'
+  if (/^(Held|Failed|Interrupted|Plan failed)/.test(s || '')) return 'problem'
+  if (/^(Reported|Round finished)/.test(s || '')) return 'done'
+  return ''
+}
 function updateRooms(list) {
   roomList = Array.isArray(list) ? list : []
   renderRoomStrip()
@@ -23,18 +28,26 @@ function updateRooms(list) {
 function updateProjects(list) {
   projectList = Array.isArray(list) ? list.filter((p) => typeof p === 'string') : []
 }
-function roomLabel(room, slot) {
-  const agent = room.agents[slot]
-  const same = room.agents.filter((a) => a.provider === agent.provider).length
-  const n = room.agents.slice(0, slot + 1).filter((a) => a.provider === agent.provider).length
-  return agent.provider + (same > 1 ? ' ' + n : '')
+async function rolesFor(project) {
+  if (!project) return { roles: [], antigravity: null }
+  if (roomRoles.project === project) return roomRoles
+  try {
+    const r = await chat.room({ action: 'roles', project })
+    roomRoles = { project, roles: r?.roles || [], antigravity: r?.antigravity || null }
+  } catch {
+    roomRoles = { project, roles: [], antigravity: null }
+  }
+  return roomRoles
 }
-const busyState = (s) => /^(Queued|Starting|Continuing|Working)/.test(s || '')
-function stateTone(s) {
-  if (busyState(s)) return 'working'
-  if (/^(Held|Failed|Interrupted|Plan failed)/.test(s || '')) return 'problem'
-  if (/^(Reported|Round finished)/.test(s || '')) return 'done'
-  return ''
+function roleName(id) {
+  return roomRoles.roles.find((r) => r.id === id)?.name || ''
+}
+function agentName(room, slot) {
+  const a = room.agents[slot]
+  const same = room.agents.filter((x) => x.provider === a.provider).length > 1
+  const n = room.agents.slice(0, slot + 1).filter((x) => x.provider === a.provider).length
+  const role = roleName(a.role)
+  return (role ? role + ' · ' : '') + a.provider + (same && !role ? ' ' + n : '')
 }
 function renderRoomStrip() {
   const box = $('rooms')
@@ -44,23 +57,21 @@ function renderRoomStrip() {
   const title = make('div')
   title.append(
     make('h2', 'Rooms'),
-    make('small', 'A coordinator plans the goal, starts agent sessions once you approve, and keeps their reports in one thread.'),
+    make('small', 'Give a goal to a team of agents with roles. The coordinator plans, you review, and Fdera starts their sessions in the project.'),
   )
   const add = make('button', '+ New room', 'accent')
   add.onclick = () => newRoomDialog()
   head.append(title, add)
   box.append(head)
   const scope = roots[0]?.toLowerCase()
-  const shown = roomList.filter(
-    (r) => !scope || r.project.toLowerCase().startsWith(scope),
-  )
+  const shown = roomList.filter((r) => !scope || r.project.toLowerCase().startsWith(scope))
   if (!shown.length) return
   const list = make('div', '', 'roomlist')
   for (const r of shown) {
     const b = make('button', '', 'roomcard ' + stateTone(r.state))
     b.append(
       make('strong', r.name),
-      make('small', roomBase(r.project) + ' · ' + r.agents.map((a) => a.provider).join(', ')),
+      make('small', roomBase(r.project) + ' · ' + r.agents.length + (r.agents.length === 1 ? ' agent' : ' agents')),
       make('small', r.state, 'state'),
     )
     b.onclick = () => showRoom(r.id)
@@ -69,10 +80,9 @@ function renderRoomStrip() {
   box.append(list)
 }
 function roomProjects() {
-  const all = [...projectList, ...roots, ...roomList.map((r) => r.project)]
   const seen = new Set()
-  return all.filter((p) => {
-    const k = p.toLowerCase()
+  return [...projectList, ...roots, ...roomList.map((r) => r.project)].filter((p) => {
+    const k = p?.toLowerCase()
     if (!p || seen.has(k)) return false
     seen.add(k)
     return true
@@ -82,37 +92,33 @@ async function newRoomDialog(draft) {
   const projects = roomProjects()
   const state = draft || {
     name: '',
-    project: roots[0] || projects[0] || '',
+    // Only preselect when a project filter is active; otherwise ask.
+    project: roots[0] || '',
     lead: $('lead')?.value || 'Claude',
     leadModel: modelFor($('lead')?.value || 'Claude'),
-    agents: Object.fromEntries(roomAgentNames.map((n) => [n, { on: true, model: modelFor(n) }])),
+    agents: roomAgentNames.map((n) => ({ provider: n, model: modelFor(n), role: '' })),
     brief: $('brief')?.value || '',
     edits: false,
     allowUnknown: false,
   }
   const form = make('div', '', 'cleanup roomform')
-  const field = (label, el) => form.append(make('label', label), el)
+  const field = (label, el, hint) => {
+    form.append(make('label', label), el)
+    if (hint) form.append(hint)
+  }
+  // Project first: roles and tool projects depend on it.
+  const project = make('select')
+  project.append(new Option('Choose a project…', ''))
+  for (const p of projects) project.append(new Option(roomBase(p) + ' · ' + p, p))
+  project.value = state.project
+  const toolsLine = make('small', '', 'hint tools')
+  field('Project', project, toolsLine)
   const name = make('input')
   name.maxLength = 80
   name.placeholder = 'e.g. Blocchi go-live and GTM'
   name.value = state.name
-  name.autofocus = true
   name.oninput = () => (state.name = name.value)
   field('Room name', name)
-  let project
-  if (projects.length) {
-    project = make('select')
-    for (const p of projects) project.append(new Option(roomBase(p) + ' · ' + p, p))
-    project.value = state.project || projects[0]
-    state.project = project.value
-    project.onchange = () => (state.project = project.value)
-  } else {
-    project = make('input')
-    project.placeholder = 'C:\\path\\to\\project'
-    project.value = state.project
-    project.oninput = () => (state.project = project.value.trim())
-  }
-  field('Project', project)
   const brief = make('textarea')
   brief.rows = 4
   brief.maxLength = 16000
@@ -144,33 +150,87 @@ async function newRoomDialog(draft) {
   drawLead()
   field('Coordinator', leadRow)
   form.append(leadModel)
-  // Agents
+  // Agents: any mix of providers, each with a role, model and effort.
   const agentBox = make('div', '', 'roomagents')
   const drawAgents = () => {
     agentBox.replaceChildren()
-    for (const n of roomAgentNames) {
-      const a = state.agents[n]
+    state.agents.forEach((a, i) => {
       const row = make('div', '', 'roomagent')
-      const check = make('label', '', 'step')
-      const box = make('input')
-      box.type = 'checkbox'
-      box.checked = a.on
-      box.onchange = () => {
-        a.on = box.checked
+      const who = make('select', '', 'provider')
+      for (const n of roomAgentNames) who.append(new Option(n, n))
+      who.value = a.provider
+      who.onchange = () => {
+        a.provider = who.value
+        a.model = modelFor(who.value)
         drawAgents()
       }
-      check.append(box, make('strong', n))
-      row.append(check)
-      if (a.on)
-        row.append(
-          modelPicker(n, a.model, (id) => {
-            a.model = id
-            drawAgents()
-          }),
-        )
+      const role = make('select', '', 'role')
+      role.append(new Option('No role', ''))
+      for (const [label, list] of [
+        ['This project', roomRoles.roles.filter((r) => r.project)],
+        ['General', roomRoles.roles.filter((r) => !r.project)],
+      ]) {
+        if (!list.length) continue
+        const group = make('optgroup')
+        group.label = label
+        for (const r of list) group.append(new Option(r.name, r.id))
+        role.append(group)
+      }
+      role.value = roomRoles.roles.some((r) => r.id === a.role) ? a.role : ''
+      role.title = roomRoles.roles.find((r) => r.id === role.value)?.description || 'Role instructions sent with every assignment'
+      role.onchange = () => {
+        a.role = role.value
+        drawAgents()
+      }
+      const remove = make('button', '×', 'remove')
+      remove.type = 'button'
+      remove.title = 'Remove this agent'
+      remove.disabled = state.agents.length === 1
+      remove.onclick = () => {
+        state.agents.splice(i, 1)
+        drawAgents()
+      }
+      const top = make('div', '', 'line')
+      top.append(who, role, remove)
+      row.append(
+        top,
+        modelPicker(a.provider, a.model, (id) => {
+          a.model = id
+          drawAgents()
+        }),
+      )
+      const desc = roomRoles.roles.find((r) => r.id === a.role)?.description
+      if (desc) row.append(make('small', desc, 'roledesc'))
       agentBox.append(row)
+    })
+    const add = make('button', '+ Add agent', 'link')
+    add.type = 'button'
+    add.disabled = state.agents.length >= 8
+    add.onclick = () => {
+      state.agents.push({ provider: 'Claude', model: modelFor('Claude'), role: '' })
+      drawAgents()
     }
+    agentBox.append(add)
   }
+  const drawTools = () => {
+    if (!state.project) {
+      toolsLine.textContent = 'Choose the project the agents should work in.'
+      return
+    }
+    const agy = roomRoles.antigravity
+    toolsLine.textContent =
+      'Claude and Codex sessions open in ' + state.project + '. ' +
+      (agy ? 'Antigravity uses its “' + agy.name + '” project.' : 'No Antigravity project points at this folder, so it uses its default CLI project.') +
+      (roomRoles.roles.some((r) => r.project) ? ' Project roles available.' : '')
+  }
+  project.onchange = async () => {
+    state.project = project.value
+    await rolesFor(state.project)
+    drawTools()
+    drawAgents()
+  }
+  await rolesFor(state.project)
+  drawTools()
   drawAgents()
   field('Agents', agentBox)
   const option = (key, text, hint) => {
@@ -191,17 +251,15 @@ async function newRoomDialog(draft) {
   )
   field('Options', options)
   form.append(
-    make(
-      'small',
-      'Creating the room asks the coordinator for a plan. Agents only start after you review it and click Start agents.',
-      'hint',
-    ),
+    make('small', 'The coordinator gets each agent’s role, model, effort and remaining capacity, and plans who does what. You review the plan before anything starts.', 'hint'),
   )
   const hook = () => {
     drawLead()
     drawAgents()
   }
   modelHooks.add(hook)
+  name.autofocus = !!state.project
+  project.autofocus = !state.project
   const ok = await dialogs.form({
     title: 'New room',
     message: 'Coordinate agents on one goal',
@@ -211,6 +269,7 @@ async function newRoomDialog(draft) {
   modelHooks.delete(hook)
   if (!ok) return
   try {
+    if (!state.project) throw Error('Choose the project the agents should work in.')
     const id = await chat.room({
       action: 'create',
       room: {
@@ -218,9 +277,7 @@ async function newRoomDialog(draft) {
         project: state.project,
         lead: state.lead,
         leadModel: state.leadModel,
-        agents: roomAgentNames
-          .filter((n) => state.agents[n].on)
-          .map((n) => ({ provider: n, model: state.agents[n].model })),
+        agents: state.agents.map(({ provider, model, role }) => ({ provider, model, role })),
         brief: state.brief,
         edits: state.edits,
         allowUnknown: state.allowUnknown,
@@ -233,17 +290,21 @@ async function newRoomDialog(draft) {
     newRoomDialog(state)
   }
 }
-function showRoom(id) {
+async function showRoom(id) {
   currentRoom = id
+  watching = null
   visible = false
   $('control').hidden = true
   hidePages()
   $('room').hidden = false
   document.body.classList.add('coordinating')
+  const room = roomList.find((r) => r.id === id)
+  if (room) await rolesFor(room.project)
   renderRoom()
 }
 function closeRoom() {
   currentRoom = null
+  watching = null
   showControl()
 }
 let roomPending = ''
@@ -253,13 +314,122 @@ async function roomAction(action) {
   try {
     await chat.room({ action, id: currentRoom })
   } catch (e) {
-    dialogs.notify(action === 'plan' ? 'No plan created' : 'Agents not started', e.message)
+    dialogs.notify(action === 'plan' ? 'No plan created' : 'Not done', e.message)
   } finally {
     roomPending = ''
     renderRoom()
   }
 }
-function openRoomSession(key) {
+// Review before start: what each agent will do, with the chance to edit or
+// skip an assignment. This is the confirmation; the service checks it.
+async function reviewStart() {
+  const room = roomList.find((r) => r.id === currentRoom)
+  if (!room) return
+  const proposed = room.tasks.filter((t) => t.state === 'Proposed')
+  const picks = proposed.map((t) => ({ slot: t.slot, run: true, task: t.task }))
+  const body = make('div', '', 'review')
+  const where = make('div', '', 'reviewwhere')
+  where.append(
+    make('strong', roomBase(room.project)),
+    make('small', room.project),
+    make('span', room.edits ? 'Agents may edit files' : 'Read-only: agents report, no file changes', 'badge ' + (room.edits ? 'edit' : 'read')),
+  )
+  if (room.tools?.Antigravity && room.agents.some((a) => a.provider === 'Antigravity'))
+    where.append(make('small', 'Antigravity project: ' + room.tools.Antigravity.name))
+  body.append(where)
+  const count = make('span')
+  const recount = () => {
+    const n = picks.filter((p) => p.run).length
+    count.textContent = n + ' of ' + picks.length + ' selected'
+  }
+  for (const t of proposed) {
+    const pick = picks.find((p) => p.slot === t.slot)
+    const a = room.agents[t.slot]
+    const card = make('section', '', 'reviewcard')
+    const head = make('label', '', 'reviewhead')
+    const box = make('input')
+    box.type = 'checkbox'
+    box.checked = true
+    box.onchange = () => {
+      pick.run = box.checked
+      card.classList.toggle('off', !box.checked)
+      recount()
+    }
+    const info = make('div')
+    info.append(make('strong', t.title || 'Assignment'), make('small', agentName(room, t.slot) + ' · ' + choiceLabel(a.provider, a.model) + (a.session ? ' · continues its session' : ' · new session')))
+    head.append(box, info)
+    card.append(head)
+    const usage = capacity(a.provider)
+    const warn = []
+    if (usage === null && !room.allowUnknown) warn.push('No fresh usage reading for ' + a.provider + ': it will be held.')
+    else if (usage !== null && usage <= 10) warn.push(a.provider + ' is at its reserve: it will be held.')
+    const role = roomRoles.roles.find((r) => r.id === a.role)
+    if (role?.edits && !room.edits) warn.push(role.name + ' normally edits files, but this room is read-only.')
+    if (t.after?.length)
+      card.append(make('small', 'Starts after: ' + t.after.map((s) => room.tasks.find((x) => x.slot === s)?.title || 'slot ' + s).join(', '), 'after'))
+    for (const w of warn) card.append(make('small', w, 'warning'))
+    const text = make('textarea')
+    text.rows = 5
+    text.maxLength = 6000
+    text.value = t.task
+    text.oninput = () => (pick.task = text.value)
+    const details = make('details')
+    details.append(make('summary', 'Instructions it will receive'), text)
+    if (t.verification) details.append(make('small', 'Done when: ' + t.verification, 'hint'))
+    card.append(details)
+    body.append(card)
+  }
+  recount()
+  body.append(count)
+  const ok = await dialogs.form({
+    title: room.name,
+    message: 'Review and start agents',
+    body,
+    confirm: 'Start selected',
+  })
+  if (!ok) return
+  roomPending = 'start'
+  renderRoom()
+  try {
+    await chat.room({ action: 'start', id: room.id, approved: picks })
+  } catch (e) {
+    dialogs.notify('Agents not started', e.message)
+  } finally {
+    roomPending = ''
+    renderRoom()
+  }
+}
+function planCard(plan, room) {
+  const box = make('div', '', 'plancard')
+  box.append(messageBody(plan.summary))
+  const grid = make('div', '', 'plangrid')
+  for (const a of plan.assignments) {
+    const task = room.tasks.find((t) => t.slot === a.slot && t.title === a.title)
+    const card = make('section', '', 'assign ' + stateTone(task?.state))
+    const top = make('div', '', 'assigntop')
+    top.append(make('small', a.agent), make('small', task?.state || '', 'state'))
+    card.append(top, make('strong', a.title))
+    if (a.why) card.append(make('p', a.why, 'why'))
+    if (a.after?.length)
+      card.append(
+        make('small', '↳ after ' + a.after.map((s) => plan.assignments.find((x) => x.slot === s)?.title || 'slot ' + s).join(', '), 'after'),
+      )
+    const more = make('details')
+    more.append(make('summary', 'Details'), messageBody(a.task))
+    if (a.verification) more.append(make('p', 'Done when: ' + a.verification, 'why'))
+    card.append(more)
+    grid.append(card)
+  }
+  box.append(grid)
+  if (plan.dependencies?.trim()) {
+    const dep = make('details', '', 'deps')
+    dep.append(make('summary', 'Sequencing and dependencies'), messageBody(plan.dependencies))
+    box.append(dep)
+  }
+  if (plan.idle?.length) box.append(make('small', 'Not used this round: ' + plan.idle.join(', '), 'hint'))
+  return box
+}
+function openInSessions(key) {
   if (!rows.some((r) => r.key === key)) {
     dialogs.notify('Session not listed yet', 'Fdera refreshes sessions every few seconds. Try again shortly.')
     return
@@ -276,79 +446,117 @@ function openRoomSession(key) {
   $('filter').value = ''
   choose(key)
 }
+async function drawWatch() {
+  const box = $('roomThread')
+  if (!watching) return
+  const { key, title } = watching
+  try {
+    const h = await chat.history(key)
+    if (watching?.key !== key) return
+    const bottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80
+    box.replaceChildren()
+    let previous
+    for (const m of h.messages) {
+      const same = previous === m.role
+      previous = m.role
+      const a = make('article', '', m.role + (same ? ' same' : ''))
+      if (!same) a.append(make('small', m.role === 'user' ? 'Fdera → agent' : title))
+      a.append(messageBody(m.body))
+      box.append(a)
+    }
+    if (!h.messages.length) box.append(make('p', h.error || 'No messages yet. The agent is starting.', 'empty'))
+    if (bottom) box.scrollTop = box.scrollHeight
+  } catch (e) {
+    box.replaceChildren(make('p', e.message, 'empty'))
+  }
+}
+function watch(key, title) {
+  watching = { key, title }
+  renderRoom()
+}
+setInterval(() => {
+  if (watching && !$('room').hidden) drawWatch()
+}, 4000)
 function renderRoom() {
   const room = roomList.find((r) => r.id === currentRoom)
   if (!room) return
   const running = room.tasks.some((t) => busyState(t.state))
   const proposed = room.tasks.filter((t) => t.state === 'Proposed').length
   $('roomScope').textContent =
-    'Room · ' + roomBase(room.project) + (room.edits ? ' · agents may edit files' : ' · read-only')
+    'Room · ' + roomBase(room.project) + ' · ' + room.project + (room.edits ? ' · agents may edit files' : ' · read-only')
   $('roomName').textContent = room.name
-  $('roomState').textContent = roomPending === 'plan' ? 'Planning…' : roomPending === 'start' ? 'Starting…' : room.state
+  $('roomState').textContent =
+    roomPending === 'plan' ? 'Planning…' : roomPending === 'start' ? 'Starting…' : room.state
   $('roomState').className = 'pill ' + stateTone(room.state)
   const plan = $('roomPlan'),
     start = $('roomStart')
   plan.textContent = room.tasks.length ? 'Plan next round' : 'Create plan'
   plan.disabled = running || !!roomPending
-  start.textContent = proposed ? 'Start ' + proposed + (proposed === 1 ? ' agent' : ' agents') : 'Start agents'
+  start.textContent = proposed ? 'Review and start ' + proposed : 'Start agents'
   start.disabled = running || !proposed || !!roomPending
   // Agents
   const agents = $('roomAgents')
-  agents.replaceChildren(make('h2', 'Agents'))
+  agents.replaceChildren(make('h2', 'Team'))
   const lead = make('section', '', 'roomagentcard lead')
-  lead.append(
-    make('small', 'Coordinator'),
-    make('strong', room.lead + (room.leadModel ? ' · ' + room.leadModel : '')),
-  )
+  lead.append(make('small', 'Coordinator'), make('strong', room.lead), make('small', choiceLabel(room.lead, room.leadModel)))
   agents.append(lead)
   room.agents.forEach((a, slot) => {
     const task = room.tasks.find((t) => t.slot === slot)
     const card = make('section', '', 'roomagentcard ' + stateTone(task?.state))
     card.append(
-      make('strong', roomLabel(room, slot)),
-      make('small', a.model || 'Default model'),
+      make('strong', agentName(room, slot)),
+      make('small', (roleName(a.role) ? a.provider + ' · ' : '') + choiceLabel(a.provider, a.model)),
       make('small', task ? task.state : 'No assignment this round', 'state'),
     )
-    if (task?.task) {
-      const t = make('p', task.task)
-      t.title = task.task
-      card.append(t)
-    }
+    if (task?.title) card.append(make('p', task.title))
     const key = a.session
       ? { Claude: 'claude', Codex: 'codex', Antigravity: 'agy' }[a.provider] + ':' + a.session
       : null
     if (key) {
-      const open = make('button', busyState(task?.state) ? 'Watch session' : 'Open session', 'link')
-      open.onclick = () => openRoomSession(key)
-      card.append(open)
+      const line = make('div', '', 'line')
+      const look = make('button', watching?.key === key ? 'Watching' : busyState(task?.state) ? 'Watch live' : 'View session', 'link')
+      look.onclick = () => watch(key, agentName(room, slot))
+      const open = make('button', 'Open in Sessions', 'link')
+      open.onclick = () => openInSessions(key)
+      line.append(look, open)
+      card.append(line)
     }
+    if (watching?.key === key) card.classList.add('watched')
     agents.append(card)
   })
-  // Thread
+  // Thread, or the watched session inside the room.
+  const bar = $('roomWatchBar')
+  bar.hidden = !watching
+  $('roomCompose').hidden = !!watching
+  if (watching) {
+    $('roomWatchTitle').textContent = watching.title + ' · live session'
+    drawWatch()
+    return
+  }
   const thread = $('roomThread')
   const bottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80
   thread.replaceChildren()
   let previous
   for (const m of room.thread) {
     const mine = m.from === 'You'
-    const same = previous === m.from
+    const same = previous === m.from && m.kind !== 'plan'
     previous = m.from
     const a = make(
       'article',
       '',
-      (mine ? 'user' : 'assistant') + (same ? ' same' : '') + (m.kind === 'error' ? ' notice' : ''),
+      (mine ? 'user' : 'assistant') + (same ? ' same' : '') + (m.kind === 'error' ? ' notice' : '') + (m.kind === 'plan' ? ' planmsg' : ''),
     )
     if (!same)
       a.append(
         make(
           'small',
           m.from +
-            (m.kind === 'plan' ? ' · plan' : m.kind === 'brief' ? ' · goal' : m.kind === 'note' ? ' · note' : '') +
+            (m.kind === 'plan' ? ' · plan' : m.kind === 'brief' ? ' · goal' : m.kind === 'note' ? ' · note' : m.title ? ' · ' + m.title : '') +
             ' · ' +
             roomTime(m.at),
         ),
       )
-    a.append(messageBody(m.text))
+    a.append(m.kind === 'plan' && m.plan ? planCard(m.plan, room) : messageBody(m.text))
     thread.append(a)
   }
   if (roomPending === 'plan' || room.state === 'Planning')
@@ -356,8 +564,12 @@ function renderRoom() {
   if (bottom) thread.scrollTop = thread.scrollHeight
 }
 $('roomPlan').onclick = () => roomAction('plan')
-$('roomStart').onclick = () => roomAction('start')
+$('roomStart').onclick = reviewStart
 $('roomClose').onclick = closeRoom
+$('roomUnwatch').onclick = () => {
+  watching = null
+  renderRoom()
+}
 $('roomDelete').onclick = async () => {
   const room = roomList.find((r) => r.id === currentRoom)
   if (

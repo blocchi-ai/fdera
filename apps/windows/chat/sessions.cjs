@@ -135,6 +135,8 @@ function catalog() {
   }
   return { rows, errors }
 }
+const codexContext =
+  /^\s*(<environment_context>|<user_instructions>|<INSTRUCTIONS>|# AGENTS\.md instructions for )/
 function parse(lines, id) {
   const messages = []
   let cwd
@@ -167,6 +169,9 @@ function parse(lines, id) {
             )
             .map((c) => c.text)
             .join('\n')
+    // Codex records the context it injects (AGENTS.md, environment) as
+    // user messages; they are not part of the conversation.
+    if (e.type === 'response_item' && m.role === 'user' && codexContext.test(body)) continue
     if (body.trim()) messages.push({ role: m.role, body: body.slice(0, 32000) })
   }
   return { messages: messages.slice(-80), cwd }

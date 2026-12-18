@@ -314,9 +314,29 @@ test('chosen model reaches planners and workers before the prompt', () => {
 test('Antigravity model list ignores progress text and malformed lines', () => {
   const c = require('./coordinator.cjs')
   assert.deepEqual(
-    c.agModels('Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\r\nbad line\n-x\tFlag\n'),
-    [{ id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' }],
+    c.agModels('Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\r\ngemini-4-neon-medium\tGemini 4 Neon (Medium)\nbad line\n-x\tFlag\norch-neon\tOrchestrator (Neon)\n'),
+    [
+      {
+        id: 'gemini-4-neon-medium',
+        name: 'Gemini 4 Neon',
+        variants: { high: 'gemini-4-neon-high', medium: 'gemini-4-neon-medium' },
+        efforts: ['medium', 'high'],
+        defaultEffort: 'medium',
+      },
+      { id: 'orch-neon', name: 'Orchestrator (Neon)' },
+    ],
   )
+})
+test('Model choices carry an optional effort for every provider', () => {
+  const c = require('./coordinator.cjs')
+  assert.deepEqual(c.modelArgs('Claude', 'opus@high'), ['--model', 'opus', '--effort', 'high'])
+  assert.deepEqual(c.modelArgs('Claude', '@max'), ['--effort', 'max'])
+  assert.deepEqual(c.modelArgs('Codex', 'gpt-x@xhigh'), ['-m', 'gpt-x', '-c', 'model_reasoning_effort=xhigh'])
+  assert.deepEqual(c.modelArgs('Antigravity', 'gemini-4-neon-high'), ['--model', 'gemini-4-neon-high'])
+  assert.deepEqual(c.modelArgs('Antigravity', 'orch@low'), ['--model', 'orch', '--effort', 'low'])
+  for (const bad of ['gpt@turbo', '@', 'a b@high', 'x@high;rm', 'm@high@low'])
+    assert.throws(() => c.checkModel(bad), bad)
+  assert.deepEqual(c.agentArgs('Codex', 'gpt-x@high').slice(0, 5), ['exec', '-m', 'gpt-x', '-c', 'model_reasoning_effort=high'])
 })
 test('Claude Desktop current usage wording is read with its reset time', () => {
   const { desktopReading } = require('./coordinator.cjs')
@@ -427,33 +447,119 @@ test('Rooms validate input, plan per agent and keep notes in the thread', () => 
   const r = require('./rooms.cjs')
   const { checkModel } = require('./coordinator.cjs')
   const project = require('node:os').tmpdir()
-  const base = { name: 'Launch', project, lead: 'Claude', agents: [{ provider: 'Claude' }, { provider: 'Codex', model: 'gpt-x' }], brief: 'Ship it' }
-  assert.throws(() => r.create({ ...base, name: '' }, checkModel))
-  assert.throws(() => r.create({ ...base, project: 'C:/missing/nowhere' }, checkModel))
-  assert.throws(() => r.create({ ...base, agents: [{ provider: 'ChatGPT' }] }, checkModel))
-  assert.throws(() => r.create({ ...base, agents: [{ provider: 'Codex', model: 'a b' }] }, checkModel))
-  assert.throws(() => r.create({ ...base, edits: 'yes' }, checkModel))
-  const room = r.create(base, checkModel, 5)
+  const roles = [{ id: 'tester', name: 'Tester', description: 'Checks', body: 'Give evidence.', skills: ['qa-kit'], project: '' }]
+  const base = { name: 'Launch', project, lead: 'Claude', agents: [{ provider: 'Claude', role: 'tester' }, { provider: 'Codex', model: 'gpt-x@high' }], brief: 'Ship it' }
+  assert.throws(() => r.create({ ...base, name: '' }, checkModel, 1, roles))
+  assert.throws(() => r.create({ ...base, project: 'C:/missing/nowhere' }, checkModel, 1, roles))
+  assert.throws(() => r.create({ ...base, agents: [{ provider: 'ChatGPT' }] }, checkModel, 1, roles))
+  assert.throws(() => r.create({ ...base, agents: [{ provider: 'Codex', model: 'a b' }] }, checkModel, 1, roles))
+  assert.throws(() => r.create({ ...base, agents: [{ provider: 'Codex', role: 'boss' }] }, checkModel, 1, roles))
+  assert.throws(() => r.create({ ...base, edits: 'yes' }, checkModel, 1, roles))
+  const room = r.create(base, checkModel, 5, roles)
   assert.equal(room.edits, false)
-  const slots = r.pool(room, (p) => (p === 'Codex' ? 40 : null))
-  assert.deepEqual(slots.map((s) => [s.key, s.status, s.left]), [['slot:0', 'new', null], ['slot:1', 'new', 40]])
-  assert.equal(slots[1].title, 'Codex (gpt-x) · new session')
-  r.applyPlan(room, { summary: 'Split', tasks: [{ key: 'slot:1', task: 'Check deploy' }] }, 6)
-  assert.deepEqual(room.tasks, [{ slot: 1, provider: 'Codex', task: 'Check deploy', state: 'Proposed' }])
-  assert.equal(room.state, 'Plan ready')
-  r.note(room, 'Use LinkedIn first', 7)
+  assert.equal(room.agents[0].role, 'tester')
+  assert.equal(r.agentLabel(room.agents[1], 1, room.agents, roles), 'Codex (gpt-x · high)')
+  assert.equal(r.agentLabel(room.agents[0], 0, room.agents, roles), 'Tester · Claude')
+  r.note(room, 'Use LinkedIn first', 6)
   assert.throws(() => r.note(room, '   '))
-  assert(r.goal(room).includes('- Use LinkedIn first'))
-  assert(r.goal(room).includes('Previous plan summary:\nSplit'))
+  const input = r.planInput(room, { roles, left: (p) => (p === 'Codex' ? 40 : null), overrides: {} })
+  assert.deepEqual(input.notes_from_user, ['Use LinkedIn first'])
+  assert.equal(input.agents[0].role, 'Tester')
+  assert.equal(input.agents[1].model.effort, 'high')
+  assert.deepEqual([input.agents[0].remaining_capacity_percent, input.agents[1].remaining_capacity_percent], [null, 40])
+  const plan = {
+    summary: 'Split',
+    dependencies: 'Test after the deploy check',
+    assignments: [
+      { slot: 1, title: 'Check deploy', task: 'Check deploy', why: 'Fast', verification: 'URL', after: [] },
+      { slot: 0, title: 'Test signup', task: 'Test signup', why: 'Tester', verification: 'Run', after: [1] },
+    ],
+  }
+  r.applyPlan(room, plan, roles, 7)
+  assert.equal(room.state, 'Plan ready')
+  assert.deepEqual(room.tasks.map((t) => [t.slot, t.title, t.state, t.after]), [[1, 'Check deploy', 'Proposed', []], [0, 'Test signup', 'Proposed', [1]]])
+  const card = room.thread.at(-1)
+  assert.equal(card.kind, 'plan')
+  assert.deepEqual(card.plan.assignments.map((a) => a.agent), ['Codex (gpt-x · high)', 'Tester · Claude'])
+  assert.deepEqual(card.plan.idle, [])
   room.agents[1].session = '00000000-0000-4000-8000-0000000000bb'
   assert.equal(r.sessionKey(room.agents[1]), 'codex:00000000-0000-4000-8000-0000000000bb')
-  assert.equal(r.pool(room)[1].status, 'idle')
   room.tasks[0].report = 'Deploy is live'
-  assert.deepEqual(r.reports(room), ['Codex (gpt-x) reported:\nDeploy is live'])
-  assert(r.prompt(room, room.tasks[0]).includes('read-only'))
+  assert.deepEqual(r.reports(room), ['Slot 1 (Check deploy) reported:\nDeploy is live'])
+  const text = r.prompt(room, room.tasks[1], roles)
+  assert(text.startsWith('Launch · Test signup\n'), 'short title line')
+  assert(text.includes('read-only'))
+  assert(text.includes('## Your role: Tester\nGive evidence.'))
+  assert(text.includes('qa-kit'))
+  assert(text.includes('### From Check deploy\nDeploy is live'), 'dependency results passed on')
+  assert(!r.prompt(room, room.tasks[0], roles).includes('## Your role'))
   const file = require('node:path').join(project, 'fdera-rooms-test-' + process.pid + '.json')
   r.save([room], file)
   assert.equal(r.load(file)[0].name, 'Launch')
   require('node:fs').unlinkSync(file)
   assert.deepEqual(r.load(file), [])
+})
+test('Room plans keep real slots, drop bad dependencies and refuse cycles', () => {
+  const { validateRoomPlan } = require('./coordinator.cjs')
+  const a = (slot, after = []) => ({ slot, title: 'T' + slot, task: 'Do ' + slot, why: '', verification: '', after })
+  const ok = validateRoomPlan({ summary: 's', dependencies: '', assignments: [a(0), a(1, [0, 0, 1, 7, 'x'])] }, 2)
+  assert.deepEqual(ok.assignments[1].after, [0])
+  assert.throws(() => validateRoomPlan({ summary: 's', dependencies: '', assignments: [a(0), a(0)] }, 2))
+  assert.throws(() => validateRoomPlan({ summary: 's', dependencies: '', assignments: [a(2)] }, 2))
+  assert.throws(() => validateRoomPlan({ summary: 's', dependencies: '', assignments: [a(0, [1]), a(1, [0])] }, 2), /Circular/)
+  assert.throws(() => validateRoomPlan({ summary: 's', dependencies: '', assignments: [{ ...a(0), title: '' }] }, 2))
+  assert.throws(() => validateRoomPlan({ summary: 's', assignments: [] }, 2))
+})
+test('Roles load from files, filtered by project, and reject bad ids', () => {
+  const fs = require('node:fs'), path = require('node:path'), os = require('node:os')
+  const r = require('./rooms.cjs')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fdera-roles-'))
+  const mine = path.join(dir, 'mine'), other = path.join(dir, 'other')
+  fs.mkdirSync(mine)
+  fs.writeFileSync(path.join(dir, 'a.md'), '---\r\nid: dev\r\nname: Dev\r\nskills: one, bad skill, two\r\n---\r\nBuild it.')
+  fs.writeFileSync(path.join(dir, 'b.md'), '---\nid: mine-qa\nname: My QA\nproject: ' + mine + '\nedits: true\n---\nTest it.')
+  fs.writeFileSync(path.join(dir, 'c.md'), '---\nid: ../evil\nname: Evil\n---\nx')
+  fs.writeFileSync(path.join(dir, 'd.md'), 'no front matter')
+  const inMine = r.loadRoles(path.join(mine, 'sub'), [dir])
+  assert.deepEqual(inMine.map((x) => x.id), ['mine-qa', 'dev'])
+  assert.deepEqual(inMine[1].skills, ['one', 'two'])
+  assert.equal(inMine[0].edits, true)
+  assert.equal(inMine[1].body, 'Build it.')
+  assert.deepEqual(r.loadRoles(other, [dir]).map((x) => x.id), ['dev'])
+  const builtIn = r.loadRoles(dir)
+  for (const id of ['developer', 'tester', 'reviewer', 'researcher', 'strategist']) assert(builtIn.some((x) => x.id === id), id)
+  fs.rmSync(dir, { recursive: true })
+})
+test('Model profiles use known Claude tiers, list data and your own notes only', () => {
+  const { modelProfile } = require('./rooms.cjs')
+  const lists = { Antigravity: [{ id: 'g-medium', name: 'Gemini', variants: { high: 'g-high', medium: 'g-medium' }, defaultEffort: 'medium', description: 'Fast' }] }
+  const g = modelProfile('Antigravity', 'g-high', lists, {})
+  assert.deepEqual([g.model, g.effort, g.description, g.tier], ['Gemini', 'high', 'Fast', undefined])
+  assert.equal(modelProfile('Claude', 'opus@max', {}, {}).tier, 4)
+  assert.equal(modelProfile('Claude', 'haiku', {}, {}).tier, 2)
+  const own = modelProfile('Antigravity', 'g-medium', lists, { 'Antigravity/g-medium': { tier: 4, strengths: 'UI work', notes: 7 } })
+  assert.deepEqual([own.tier, own.strengths, own.notes], [4, 'UI work', undefined])
+  assert.equal(modelProfile('Codex', '', {}, { 'Codex/': { tier: 9 } }).tier, undefined)
+})
+test('Antigravity sessions use the project that owns the folder', () => {
+  const fs = require('node:fs'), path = require('node:path'), os = require('node:os')
+  const { agyProject } = require('./rooms.cjs')
+  const { agentArgs } = require('./coordinator.cjs')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fdera-agy-'))
+  const repo = path.join(dir, 'repo')
+  const uri = require('node:url').pathToFileURL(repo).href
+  fs.writeFileSync(path.join(dir, 'p1.json'), JSON.stringify({ id: 'p-1', name: 'repo', projectResources: { resources: [{ gitFolder: { folderUri: uri } }] } }))
+  fs.writeFileSync(path.join(dir, 'p2.json'), JSON.stringify({ id: 'bad id;', name: 'x', projectResources: { resources: [{ gitFolder: { folderUri: uri } }] } }))
+  assert.deepEqual(agyProject(path.join(repo, 'apps', 'web'), dir), { id: 'p-1', name: 'repo' })
+  assert.equal(agyProject(repo + '-other', dir), null)
+  fs.rmSync(dir, { recursive: true })
+  const args = agentArgs('Antigravity', '', { project: 'p-1' })
+  assert.equal(args[args.indexOf('--project') + 1], 'p-1')
+  assert(!agentArgs('Antigravity', '', { project: 'p-1', resume: true, session: '00000000-0000-4000-8000-0000000000aa' }).includes('--project'))
+  assert.throws(() => agentArgs('Antigravity', '', { project: '--yolo' }))
+})
+test('Codex injected context is not shown as conversation', () => {
+  const { parse } = require('./sessions.cjs')
+  const r = (x) => JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: x }] } })
+  assert.deepEqual(parse([r('# AGENTS.md instructions for C:/x\n<INSTRUCTIONS>'), r('<environment_context><cwd>x</cwd>'), r('Hi')], 'z').messages, [{ role: 'user', body: 'Hi' }])
 })

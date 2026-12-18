@@ -582,7 +582,13 @@ async function cleanup({ project, provider, model = '', tasks = [], notes = '' }
   const key = 'cleanup:' + ++cleanupSerial + '-' + Date.now()
   const args = [
     ...coordinator.modelArgs(provider, model),
-    ...(provider === 'Antigravity' ? ['--prompt-interactive', prompt] : [prompt]),
+    ...(provider === 'Antigravity'
+      ? [
+          ...(rooms.agyProject(project) ? ['--project', rooms.agyProject(project).id] : []),
+          '--prompt-interactive',
+          prompt,
+        ]
+      : [prompt]),
   ]
   const p = require('node-pty').spawn(exe, args, {
     cwd: project,
@@ -614,7 +620,7 @@ let roomList = rooms.load()
 // Work that was running when Fdera stopped cannot be followed any more.
 for (const r of roomList)
   for (const t of r.tasks || [])
-    if (/^(Queued|Starting|Continuing|Working)/.test(t.state)) {
+    if (/^(Queued|Waiting|Starting|Continuing|Working)/.test(t.state)) {
       t.state = 'Interrupted · open its session to check'
       r.state = 'Round interrupted'
     }
@@ -640,8 +646,16 @@ function roomLog(room, from, kind, text) {
   room.thread = room.thread.slice(-200)
   room.updated = Date.now()
 }
-const roomRunning = (room) =>
-  room.tasks.some((t) => /^(Queued|Starting|Continuing|Working)/.test(t.state))
+const busyTask = /^(Queued|Waiting|Starting|Continuing|Working)/
+const roomRunning = (room) => room.tasks.some((t) => busyTask.test(t.state))
+async function modelCatalog() {
+  if (modelList) return modelList
+  try {
+    return await models()
+  } catch {
+    return {}
+  }
+}
 async function roomPlan(room) {
   if (roomBusy.has(room.id) || roomRunning(room))
     throw Error('Agents in this room are still working.')
@@ -652,49 +666,38 @@ async function roomPlan(room) {
     await Promise.all([quotas(), refresh()])
     const lead = room.lead
     if (lead === 'Claude' && !(await claudeSignedIn()))
-      throw Error(
-        'Sign in once with claude auth login to use Claude as coordinator.',
-      )
+      throw Error('Sign in once with claude auth login to use Claude as coordinator.')
     const remaining = coordinator.available(readings[lead])
     if (remaining === null ? !room.allowUnknown : remaining <= 10)
       throw Error(
-        lead +
-          ' needs capacity above the 10% reserve. Unknown usage requires the room option.',
+        lead + ' needs capacity above the 10% reserve. Unknown usage requires the room option.',
       )
-    const slots = rooms.pool(room, (p) => coordinator.available(readings[p]))
+    const roles = rooms.loadRoles(room.project)
+    const input = rooms.planInput(room, {
+      roles,
+      lists: await modelCatalog(),
+      left: (p) => coordinator.available(readings[p]),
+    })
     const updates = rooms.reports(room)
     if (
       (await confirm({
         message:
-          'Plan ' +
-          (room.tasks.length ? 'the next round' : 'this room') +
-          ' with ' +
-          lead +
-          (room.leadModel ? ' (' + room.leadModel + ')' : '') +
-          '?',
+          'Plan ' + (room.tasks.length ? 'the next round' : 'this room') + ' with ' + lead +
+          (room.leadModel ? ' (' + room.leadModel.replace('@', ' · ') + ')' : '') + '?',
         detail:
           'Sends the room goal, your notes' +
           (updates.length ? ', ' + updates.length + ' agent reports' : '') +
-          ' and the agent list to ' +
-          lead +
-          '. No agent starts until you approve the plan.\n\n' +
-          slots.map((s) => s.title).join('\n'),
+          ', and each agent’s role, model and remaining capacity to ' + lead +
+          '. Nothing starts until you review the plan.\n\n' +
+          room.agents.map((a, i) => rooms.agentLabel(a, i, room.agents, roles)).join('\n'),
         confirm: 'Create plan',
       })) !== 1
     )
       return null
     room.state = 'Planning'
     storeRooms()
-    const plan = await coordinator.plan(
-      bin(lead),
-      rooms.goal(room),
-      slots,
-      remaining,
-      updates,
-      lead,
-      room.leadModel,
-    )
-    rooms.applyPlan(room, plan)
+    const plan = await coordinator.planRoom(bin(lead), lead, room.leadModel, input, updates)
+    rooms.applyPlan(room, plan, roles)
     storeRooms()
     quotas()
     return true
@@ -708,69 +711,103 @@ async function roomPlan(room) {
     roomBusy.delete(room.id)
   }
 }
-async function roomStart(room) {
+// The page shows the plan for review; this receives what the user approved:
+// which assignments to run and their (possibly edited) text.
+async function roomStart(room, approved) {
   if (roomBusy.has(room.id) || roomRunning(room))
     throw Error('Agents in this room are still working.')
-  const tasks = room.tasks.filter((t) => t.state === 'Proposed')
-  if (!tasks.length) throw Error('No proposed assignments. Plan a round first.')
+  const proposed = room.tasks.filter((t) => t.state === 'Proposed')
+  if (!proposed.length) throw Error('No proposed assignments. Plan a round first.')
+  if (!Array.isArray(approved) || approved.length !== proposed.length)
+    throw Error('The plan changed. Review it again.')
+  for (const a of approved) {
+    const t = proposed.find((x) => x.slot === a?.slot)
+    if (!t || typeof a.run !== 'boolean' || typeof a.task !== 'string' || !a.task.trim() || a.task.length > 6000)
+      throw Error('The plan changed. Review it again.')
+  }
+  const chosen = proposed.filter((t) => approved.find((a) => a.slot === t.slot).run)
+  if (!chosen.length) throw Error('Choose at least one assignment to start.')
   roomBusy.add(room.id)
   try {
     await Promise.all([quotas(), refresh()])
-    const claudeReady =
-      !tasks.some((t) => t.provider === 'Claude') || (await claudeSignedIn())
-    if (
-      (await confirm({
-        message:
-          'Start ' +
-          tasks.length +
-          (tasks.length === 1 ? ' agent' : ' agents') +
-          ' in ' +
-          path.basename(room.project) +
-          '?',
-        detail:
-          room.project +
-          '\n\n' +
-          tasks
-            .map((t) => {
-              const a = room.agents[t.slot]
-              return (
-                rooms.agentLabel(a, t.slot, room.agents) +
-                (a.session ? ' · continues its session' : ' · new session') +
-                '\n  ' +
-                t.task.replace(/\s+/g, ' ').slice(0, 180)
-              )
-            })
-            .join('\n') +
-          '\n\n' +
-          (room.edits
-            ? 'Agents may edit files in this project. Commands that need approval are refused, not auto-approved.'
-            : 'Read-only: agents investigate and report back without changing files.') +
-          ' Each runs in the background and appears under Sessions, where you can resume it.',
-        confirm: 'Start agents',
-      })) !== 1
-    )
-      return null
-    for (const t of tasks) t.state = 'Queued'
+    const claudeReady = !chosen.some((t) => t.provider === 'Claude') || (await claudeSignedIn())
+    for (const t of proposed) {
+      const a = approved.find((x) => x.slot === t.slot)
+      if (!a.run) {
+        t.state = 'Skipped'
+        continue
+      }
+      if (a.task.trim() !== t.task) t.edited = true
+      t.task = a.task.trim()
+      t.after = (t.after || []).filter((s) => chosen.some((c) => c.slot === s))
+      t.state = 'Queued'
+    }
     room.state = 'Running'
-    storeRooms()
-    Promise.all(tasks.map((t) => roomTask(room, t, claudeReady))).finally(
-      () => {
-        room.state = room.tasks.some((t) => t.state.startsWith('Held'))
-          ? 'Round finished · some held'
-          : 'Round finished'
-        storeRooms()
-        refresh().catch(() => {})
-        quotas()
-      },
+    roomLog(
+      room,
+      'You',
+      'start',
+      'Started ' + chosen.length + (chosen.length === 1 ? ' assignment' : ' assignments') +
+        (chosen.length < proposed.length ? ', skipped ' + (proposed.length - chosen.length) : '') + '.',
     )
+    storeRooms()
+    runRound(room, chosen, claudeReady).finally(() => {
+      room.state = room.tasks.some((t) => /^(Held|Failed)/.test(t.state))
+        ? 'Round finished · needs attention'
+        : 'Round finished'
+      storeRooms()
+      refresh().catch(() => {})
+      quotas()
+    })
     return true
   } finally {
     roomBusy.delete(room.id)
   }
 }
+// Starts each assignment once the assignments it depends on have reported.
+function runRound(room, tasks, claudeReady) {
+  const outcome = new Map()
+  const started = new Set()
+  return new Promise((resolve) => {
+    const tick = () => {
+      let changed = true
+      while (changed) {
+        changed = false
+        for (const t of tasks) {
+          if (started.has(t.slot)) continue
+          const deps = t.after || []
+          if (deps.some((s) => outcome.get(s) === false)) {
+            started.add(t.slot)
+            outcome.set(t.slot, false)
+            t.state = 'Held · an assignment it depends on did not finish'
+            changed = true
+          } else if (deps.every((s) => outcome.get(s) === true)) {
+            started.add(t.slot)
+            changed = true
+            roomTask(room, t, claudeReady).then(() => {
+              outcome.set(t.slot, t.state === 'Reported')
+              tick()
+            })
+          } else {
+            t.state =
+              'Waiting for ' +
+              deps
+                .filter((s) => !outcome.has(s))
+                .map((s) => tasks.find((x) => x.slot === s)?.title)
+                .join(', ')
+          }
+        }
+      }
+      storeRooms()
+      if (outcome.size === tasks.length) resolve()
+    }
+    tick()
+  })
+}
 async function roomTask(room, task, claudeReady) {
   const agent = room.agents[task.slot]
-  const label = rooms.agentLabel(agent, task.slot, room.agents)
+  const roles = rooms.loadRoles(room.project)
+  const label = rooms.agentLabel(agent, task.slot, room.agents, roles)
   const hold = (why) => {
     task.state = 'Held · ' + why
     roomLog(room, 'Fdera', 'error', label + ' held: ' + why)
@@ -778,14 +815,12 @@ async function roomTask(room, task, claudeReady) {
   }
   const exe = bin(agent.provider)
   if (!exe) return hold(agent.provider + ' CLI not found')
-  if (agent.provider === 'Claude' && !claudeReady)
-    return hold('Sign in to Claude Code')
+  if (agent.provider === 'Claude' && !claudeReady) return hold('Sign in to Claude Code')
   const left = coordinator.available(readings[agent.provider])
   if (left === null ? !room.allowUnknown : left <= 10)
     return hold(left === null ? 'Usage unknown' : 'Capacity at reserve')
   let key = rooms.sessionKey(agent)
-  if (key && (live.has(key) || running.has(key)))
-    return hold('Its session is open in Fdera')
+  if (key && (live.has(key) || running.has(key))) return hold('Its session is open in Fdera')
   const known = key && rows.get(key)
   if (known?.status && known.status !== 'idle') return hold('Its session is busy')
   if (key) running.add(key)
@@ -797,8 +832,14 @@ async function roomTask(room, task, claudeReady) {
       exe,
       agent.provider,
       room.project,
-      rooms.prompt(room, task),
-      { model: agent.model, edits: room.edits, resume: !!agent.session, session: agent.session },
+      rooms.prompt(room, task, roles),
+      {
+        model: agent.model,
+        edits: room.edits,
+        resume: !!agent.session,
+        session: agent.session,
+        project: agent.provider === 'Antigravity' ? rooms.agyProject(room.project)?.id : undefined,
+      },
       (id) => {
         if (!agent.session) agent.session = id
         if (!key) {
@@ -814,14 +855,10 @@ async function roomTask(room, task, claudeReady) {
     task.report = result.report
     task.state = 'Reported'
     roomLog(room, label, 'report', result.report)
+    room.thread.at(-1).title = task.title
   } catch {
     task.state = 'Failed · open its session before retrying'
-    roomLog(
-      room,
-      'Fdera',
-      'error',
-      label + ' did not return a result. Open its session to see what happened before retrying.',
-    )
+    roomLog(room, 'Fdera', 'error', label + ' did not return a result. Open its session to see what happened before retrying.')
   } finally {
     if (key) running.delete(key)
     storeRooms()
@@ -830,15 +867,23 @@ async function roomTask(room, task, claudeReady) {
 async function room(value) {
   const { action, id } = value || {}
   if (action === 'list') return publishRooms()
+  if (action === 'roles') {
+    if (typeof value.project !== 'string' || !path.isAbsolute(value.project)) return []
+    return {
+      roles: rooms.loadRoles(value.project).map(({ body, ...rest }) => rest),
+      antigravity: rooms.agyProject(value.project),
+    }
+  }
   if (action === 'create') {
     const created = rooms.create(value.room, coordinator.checkModel)
+    created.tools = { Antigravity: rooms.agyProject(created.project) }
     roomList.unshift(created)
     storeRooms()
     return created.id
   }
   const target = findRoom(id)
   if (action === 'plan') return roomPlan(target)
-  if (action === 'start') return roomStart(target)
+  if (action === 'start') return roomStart(target, value.approved)
   if (action === 'note') {
     rooms.note(target, value.text)
     storeRooms()

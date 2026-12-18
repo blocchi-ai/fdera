@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "dependencies", "assignments"],
+  "properties": {
+    "summary": { "type": "string" },
+    "dependencies": { "type": "string" },
+    "assignments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["slot", "title", "task", "why", "verification", "after"],
+        "properties": {
+          "slot": { "type": "integer" },
+          "title": { "type": "string" },
+          "task": { "type": "string" },
+          "why": { "type": "string" },
+          "verification": { "type": "string" },
+          "after": { "type": "array", "items": { "type": "integer" } }
+        }
+      }
+    }
+  }
+}

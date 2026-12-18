@@ -1063,24 +1063,216 @@ dialog.modal textarea {
   margin-top: 0;
 }
 .roomagent {
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  background: #151a1f;
+  border: 1px solid #2c373e;
+  border-radius: 10px;
+}
+.roomagent .line,
+.roomagentcard .line {
   display: flex;
+  gap: 6px;
   align-items: center;
+}
+.roomform .roomagent select.provider {
+  width: 130px;
+  flex: none;
+}
+.roomform .roomagent select.role {
+  flex: 1;
+  width: auto;
+}
+.roomagent .remove {
+  flex: none;
+  width: 30px;
+  padding: 6px 0;
+}
+.roomagent .roledesc,
+.roomform .tools {
+  color: #9eafbd;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.roomagentcard.watched {
+  outline: 1px solid #6be6c3;
+}
+.roomagentcard .line .link {
+  margin-top: 6px;
+}
+/* Plan: one card per assignment */
+#roomThread article.planmsg {
+  max-width: none;
+}
+.plancard {
+  display: grid;
   gap: 10px;
 }
-.roomagent .step {
-  width: 140px;
-  flex: none;
-  display: flex;
-  align-items: center;
+.plangrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
   gap: 10px;
-  padding: 6px 4px;
+}
+.assign {
+  --tone: #4a5660;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 11px 12px;
+  background: #151a1f;
+  border: 1px solid #2c373e;
+  border-top: 3px solid var(--tone);
+  border-radius: 10px;
+  min-width: 0;
+}
+.assign.working {
+  --tone: #ffc471;
+}
+.assign.problem {
+  --tone: #ff8d8d;
+}
+.assign.done {
+  --tone: #6be6c3;
+}
+.assigntop {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: #9eafbd;
+  font-size: 12px;
+}
+.assigntop .state {
+  color: var(--tone);
+  font-weight: 600;
+  text-align: right;
+}
+.assign strong {
+  font-size: 14px;
+  line-height: 1.35;
+}
+.assign .why {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #b4c2ce;
+}
+.assign .after,
+.reviewcard .after {
+  color: #b59cff;
+  font-size: 12px;
+}
+.assign details summary,
+.plancard .deps summary,
+.reviewcard details summary {
+  cursor: pointer;
+  color: #9eafbd;
+  font-size: 12.5px;
+  margin-top: 4px;
+}
+.assign details[open] {
+  font-size: 13px;
+}
+/* Review before start */
+dialog.modal:has(.review) {
+  width: min(760px, 94vw);
+}
+.review {
+  display: grid;
+  gap: 10px;
+  max-height: 62vh;
+  overflow: auto;
+  padding-right: 4px;
+}
+.reviewwhere {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 10px;
+  padding: 10px 12px;
+  background: #151a1f;
+  border-radius: 10px;
+}
+.reviewwhere small {
+  color: #9eafbd;
+}
+.badge {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+}
+.badge.read {
+  color: #6be6c3;
+  background: #1b3530;
+}
+.badge.edit {
+  color: #ffc471;
+  background: #3a2f1d;
+}
+.reviewcard {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid #2c373e;
+  border-radius: 10px;
+}
+.reviewcard.off {
+  opacity: 0.5;
+}
+.reviewhead {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
   cursor: pointer;
 }
-.roomagent input {
+.reviewhead input {
+  margin-top: 3px;
   width: 16px;
   height: 16px;
-  margin: 0;
   accent-color: #6be6c3;
+}
+.reviewhead div {
+  display: grid;
+  gap: 2px;
+}
+.reviewhead small,
+.reviewcard .hint {
+  color: #9eafbd;
+}
+.reviewcard .warning {
+  color: #ffc471;
+  font-size: 12px;
+}
+.reviewcard textarea {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 6px;
+  font: inherit;
+  font-size: 13px;
+  color: inherit;
+  background: #11161b;
+  border: 1px solid #333c43;
+  border-radius: 8px;
+  padding: 8px;
+}
+/* Watching a session inside the room */
+.watchbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+  background: #1b3530;
+  border-radius: 10px;
+}
+.watchbar[hidden],
+.roomcompose[hidden] {
+  display: none;
+}
+.watchbar button {
+  margin-left: auto;
 }
 .roomagents {
   display: grid;
@@ -1092,4 +1284,28 @@ dialog.modal textarea {
 }
 dialog.modal:has(.roomform) {
   width: min(620px, 94vw);
+}
+.modelpick {
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+}
+.modelpick select.model {
+  flex: 1 1 60%;
+  min-width: 0;
+}
+.modelpick select.effort {
+  flex: 1 1 40%;
+}
+.modelpick {
+  margin-top: 12px;
+}
+.modelpick select.model {
+  margin-top: 0;
+  width: auto;
+}
+.cleanup .modelpick,
+.roomagent .modelpick {
+  margin-top: 0;
+  flex: 1;
 }
