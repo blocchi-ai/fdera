@@ -855,7 +855,7 @@ async function roomTask(room, task, claudeReady) {
     task.report = result.report
     task.state = 'Reported'
     roomLog(room, label, 'report', result.report)
-    room.thread.at(-1).title = task.title
+    Object.assign(room.thread.at(-1), { title: task.title, slot: task.slot })
   } catch {
     task.state = 'Failed · open its session before retrying'
     roomLog(room, 'Fdera', 'error', label + ' did not return a result. Open its session to see what happened before retrying.')

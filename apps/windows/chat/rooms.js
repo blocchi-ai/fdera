@@ -5,7 +5,9 @@ let roomList = [],
   projectList = [],
   currentRoom = null,
   roomRoles = { project: '', roles: [], antigravity: null },
-  watching = null
+  feedFilter = 'all'
+// Agent transcripts for the room feed, by session key.
+const transcripts = new Map()
 const roomAgentNames = ['Claude', 'Codex', 'Antigravity']
 const roomBase = (p) => p.split(/[\\/]/).filter(Boolean).pop() || p
 const roomTime = (t) =>
@@ -295,8 +297,8 @@ async function newRoomDialog(draft) {
   }
 }
 async function showRoom(id) {
+  if (currentRoom !== id) feedFilter = 'all'
   currentRoom = id
-  watching = null
   visible = false
   $('control').hidden = true
   hidePages()
@@ -305,10 +307,10 @@ async function showRoom(id) {
   const room = roomList.find((r) => r.id === id)
   if (room) await rolesFor(room.project)
   renderRoom()
+  if (room) startFeed(room)
 }
 function closeRoom() {
   currentRoom = null
-  watching = null
   showControl()
 }
 let roomPending = ''
@@ -450,37 +452,189 @@ function openInSessions(key) {
   $('filter').value = ''
   choose(key)
 }
-async function drawWatch() {
-  const box = $('roomThread')
-  if (!watching) return
-  const { key, title } = watching
-  try {
-    const h = await chat.history(key)
-    if (watching?.key !== key) return
-    const bottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80
-    box.replaceChildren()
-    let previous
-    for (const m of h.messages) {
-      const same = previous === m.role
-      previous = m.role
-      const a = make('article', '', m.role + (same ? ' same' : ''))
-      if (!same) a.append(make('small', m.role === 'user' ? 'Fdera → agent' : title))
-      a.append(messageBody(m.body))
-      box.append(a)
+const sessionKeyOf = (a) =>
+  a.session ? { Claude: 'claude', Codex: 'codex', Antigravity: 'agy' }[a.provider] + ':' + a.session : null
+const agentColors = ['#6be6c3', '#8fb8ff', '#ffb38a', '#f08ccf', '#d6e07a', '#7fd6ff', '#c9a7ff', '#ff9e9e']
+const agentColor = (slot) => agentColors[slot % agentColors.length]
+async function loadTranscripts(room, onlyBusy) {
+  await Promise.all(
+    room.agents.map(async (a, slot) => {
+      const key = sessionKeyOf(a)
+      if (!key) return
+      const task = room.tasks.find((t) => t.slot === slot)
+      if (onlyBusy && transcripts.has(key) && !busyState(task?.state)) return
+      try {
+        const h = await chat.history(key)
+        transcripts.set(key, h.messages || [])
+      } catch {}
+    }),
+  )
+}
+// One timeline: the room thread (goal, notes, plans, final reports) plus what
+// each agent says in its own session, ordered by time.
+function feedItems(room) {
+  const items = room.thread.map((m, i) => {
+    // Reports from before slots were recorded: match them to their task.
+    if (m.kind === 'report' && !Number.isInteger(m.slot)) {
+      const t = room.tasks.find((t) => t.report?.trim() === m.text.trim())
+      if (t) m = { ...m, slot: t.slot, title: m.title || t.title }
     }
-    if (!h.messages.length) box.append(make('p', h.error || 'No messages yet. The agent is starting.', 'empty'))
-    if (bottom) box.scrollTop = box.scrollHeight
-  } catch (e) {
-    box.replaceChildren(make('p', e.message, 'empty'))
+    return { at: m.at, order: i, source: 'room', m }
+  })
+  const reports = new Set(room.thread.filter((m) => m.kind === 'report').map((m) => m.text.trim()))
+  room.agents.forEach((a, slot) => {
+    let last = 0
+    for (const m of transcripts.get(sessionKeyOf(a)) || []) {
+      const at = m.at || last
+      last = at
+      if (m.role === 'assistant' && reports.has(m.body.trim())) continue
+      items.push({ at, order: 0, source: 'agent', slot, m })
+    }
+  })
+  const keep = (x) => {
+    if (feedFilter === 'all') return true
+    if (feedFilter === 'room') return x.source === 'room' && x.m.kind !== 'report'
+    if (x.source === 'agent') return x.slot === feedFilter
+    return x.m.kind === 'plan' || (x.m.kind === 'report' && x.m.slot === feedFilter)
   }
+  return items.filter(keep).sort((x, y) => (x.at || 0) - (y.at || 0) || x.order - y.order)
 }
-function watch(key, title) {
-  watching = { key, title }
-  renderRoom()
+function clamp(body, limit = 1400) {
+  const el = messageBody(body)
+  if (body.length <= limit) return [el]
+  const wrap = make('div', '', 'clamp')
+  const more = make('button', 'Show more', 'link more')
+  more.onclick = () => {
+    wrap.classList.toggle('open')
+    more.textContent = wrap.classList.contains('open') ? 'Show less' : 'Show more'
+  }
+  wrap.append(el)
+  return [wrap, more]
 }
-setInterval(() => {
-  if (watching && !$('room').hidden) drawWatch()
-}, 4000)
+function agentArticle(room, item, previous) {
+  const m = item.m
+  const name = agentName(room, item.slot)
+  let who, cls, label, body
+  if (m.role === 'user') {
+    // Fdera's assignment prompt: show its title line, full text on demand.
+    const first = m.body.split('\n')[0]
+    const assigned =
+      first.startsWith(room.name + ' · ') || /Fdera room assignment/.test(m.body.slice(0, 400))
+    who = 'to:' + item.slot
+    cls = 'handoff'
+    label = (assigned ? 'Assignment → ' : 'You → ') + name
+    if (assigned) {
+      const d = make('details')
+      d.append(make('summary', first.replace(room.name + ' · ', '')), messageBody(m.body))
+      body = [d]
+    } else body = clamp(m.body)
+  } else {
+    who = 'agent:' + item.slot
+    cls = 'assistant agentmsg'
+    label = name
+    body = clamp(m.body)
+  }
+  const a = make('article', '', cls + (previous === who ? ' same' : ''))
+  a.style.setProperty('--agent', agentColor(item.slot))
+  if (previous !== who) a.append(make('small', label + (m.at ? ' · ' + roomTime(m.at) : '')))
+  a.append(...body)
+  return [a, who]
+}
+function roomArticle(room, m, previous) {
+  if (m.kind === 'start') {
+    const e = make('article', m.text + ' · ' + roomTime(m.at), 'eventmsg')
+    return [e, 'event']
+  }
+  const mine = m.from === 'You'
+  const who = 'room:' + m.from + m.kind
+  const same = previous === who && m.kind !== 'plan' && m.kind !== 'report'
+  const a = make(
+    'article',
+    '',
+    (mine ? 'user' : 'assistant') +
+      (same ? ' same' : '') +
+      (m.kind === 'error' ? ' notice' : '') +
+      (m.kind === 'plan' ? ' planmsg' : '') +
+      (m.kind === 'report' ? ' reportmsg' : '') +
+      (m.kind === 'start' ? ' eventmsg' : ''),
+  )
+  if (m.kind === 'report' && Number.isInteger(m.slot)) a.style.setProperty('--agent', agentColor(m.slot))
+  const kind = {
+    plan: ' · plan',
+    brief: ' · goal',
+    note: ' · note',
+    report: ' · final report' + (m.title ? ' · ' + m.title : ''),
+  }[m.kind] || ''
+  if (!same) a.append(make('small', m.from + kind + ' · ' + roomTime(m.at)))
+  if (m.kind === 'plan' && m.plan) a.append(planCard(m.plan, room))
+  else if (m.kind === 'report') a.append(...clamp(m.text))
+  else a.append(messageBody(m.text))
+  return [a, who]
+}
+function renderFeed(room) {
+  const thread = $('roomThread')
+  const bottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80
+  const scroll = thread.scrollTop
+  // Keep expanded details open across live refreshes.
+  const open = new Set(
+    [...thread.querySelectorAll('details[open] > summary, .clamp.open')].map((el) => el.textContent.slice(0, 80)),
+  )
+  thread.replaceChildren()
+  let previous
+  for (const item of feedItems(room)) {
+    const [a, who] =
+      item.source === 'agent' ? agentArticle(room, item, previous) : roomArticle(room, item.m, previous)
+    previous = who
+    thread.append(a)
+  }
+  for (const s of thread.querySelectorAll('details > summary'))
+    if (open.has(s.textContent.slice(0, 80))) s.parentElement.open = true
+  for (const c of thread.querySelectorAll('.clamp'))
+    if (open.has(c.textContent.slice(0, 80))) {
+      c.classList.add('open')
+      c.nextSibling.textContent = 'Show less'
+    }
+  if (roomPending === 'plan' || room.state === 'Planning')
+    thread.append(make('p', room.lead + ' is planning…', 'empty live'))
+  for (const t of room.tasks.filter((t) => busyState(t.state)))
+    if (feedFilter === 'all' || feedFilter === t.slot) {
+      const p = make('p', agentName(room, t.slot) + ' · ' + t.state.toLowerCase() + '…', 'empty live')
+      p.style.setProperty('--agent', agentColor(t.slot))
+      thread.append(p)
+    }
+  if (!thread.children.length) thread.append(make('p', 'Nothing here yet.', 'empty'))
+  thread.scrollTop = bottom ? thread.scrollHeight : scroll
+}
+function renderFilter(room) {
+  const bar = $('roomFilter')
+  bar.replaceChildren()
+  const chip = (value, text, extra = '', color) => {
+    const b = make('button', '', 'chip' + (feedFilter === value ? ' active' : '') + extra)
+    if (color) b.style.setProperty('--agent', color)
+    b.append(make('span', '', 'dot'), document.createTextNode(text))
+    b.onclick = () => {
+      feedFilter = value
+      renderRoom()
+    }
+    bar.append(b)
+  }
+  chip('all', 'Everyone')
+  chip('room', 'Coordinator and you', '', '#b59cff')
+  room.agents.forEach((a, slot) => {
+    const task = room.tasks.find((t) => t.slot === slot)
+    chip(slot, agentName(room, slot), busyState(task?.state) ? ' busy' : '', agentColor(slot))
+  })
+}
+let feedTimer = null
+function startFeed(room) {
+  clearInterval(feedTimer)
+  loadTranscripts(room, false).then(renderRoom)
+  feedTimer = setInterval(() => {
+    const r = roomList.find((x) => x.id === currentRoom)
+    if (!r || $('room').hidden) return clearInterval(feedTimer)
+    if (r.tasks.some((t) => busyState(t.state))) loadTranscripts(r, true).then(renderRoom)
+  }, 4000)
+}
 function renderRoom() {
   const room = roomList.find((r) => r.id === currentRoom)
   if (!room) return
@@ -498,82 +652,57 @@ function renderRoom() {
   plan.disabled = running || !!roomPending
   start.textContent = proposed ? 'Review and start ' + proposed : 'Start agents'
   start.disabled = running || !proposed || !!roomPending
-  // Agents
   const agents = $('roomAgents')
   agents.replaceChildren(make('h2', 'Team'))
-  const lead = make('section', '', 'roomagentcard lead')
+  const lead = make('section', '', 'roomagentcard lead' + (feedFilter === 'room' ? ' watched' : ''))
   lead.append(make('small', 'Coordinator'), make('strong', room.lead), make('small', choiceLabel(room.lead, room.leadModel)))
+  lead.title = 'Show only the coordinator and your notes'
+  lead.onclick = () => {
+    feedFilter = feedFilter === 'room' ? 'all' : 'room'
+    renderRoom()
+  }
   agents.append(lead)
   room.agents.forEach((a, slot) => {
     const task = room.tasks.find((t) => t.slot === slot)
-    const card = make('section', '', 'roomagentcard ' + stateTone(task?.state))
+    const card = make('section', '', 'roomagentcard ' + stateTone(task?.state) + (feedFilter === slot ? ' watched' : ''))
+    card.style.setProperty('--agent', agentColor(slot))
+    const name = make('strong')
+    name.append(make('span', '', 'swatch'), document.createTextNode(agentName(room, slot)))
     card.append(
-      make('strong', agentName(room, slot)),
+      name,
       make('small', (roleName(a.role) ? a.provider + ' · ' : '') + choiceLabel(a.provider, a.model)),
       make('small', task ? task.state : 'No assignment this round', 'state'),
     )
     if (task?.title) card.append(make('p', task.title))
-    const key = a.session
-      ? { Claude: 'claude', Codex: 'codex', Antigravity: 'agy' }[a.provider] + ':' + a.session
-      : null
-    if (key) {
-      const line = make('div', '', 'line')
-      const look = make('button', watching?.key === key ? 'Watching' : busyState(task?.state) ? 'Watch live' : 'View session', 'link')
-      look.onclick = () => watch(key, agentName(room, slot))
-      const open = make('button', 'Open in Sessions', 'link')
-      open.onclick = () => openInSessions(key)
-      line.append(look, open)
-      card.append(line)
+    card.title = 'Show only ' + agentName(room, slot) + ' in the conversation'
+    card.onclick = () => {
+      feedFilter = feedFilter === slot ? 'all' : slot
+      renderRoom()
     }
-    if (watching?.key === key) card.classList.add('watched')
+    const key = sessionKeyOf(a)
+    if (key) {
+      const open = make('button', 'Open in Sessions', 'link')
+      open.onclick = (e) => {
+        e.stopPropagation()
+        openInSessions(key)
+      }
+      card.append(open)
+    }
     agents.append(card)
   })
-  // Thread, or the watched session inside the room.
-  const bar = $('roomWatchBar')
-  bar.hidden = !watching
-  $('roomCompose').hidden = !!watching
-  if (watching) {
-    $('roomWatchTitle').textContent = watching.title + ' · live session'
-    drawWatch()
-    return
-  }
-  const thread = $('roomThread')
-  const bottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80
-  thread.replaceChildren()
-  let previous
-  for (const m of room.thread) {
-    const mine = m.from === 'You'
-    const same = previous === m.from && m.kind !== 'plan'
-    previous = m.from
-    const a = make(
-      'article',
-      '',
-      (mine ? 'user' : 'assistant') + (same ? ' same' : '') + (m.kind === 'error' ? ' notice' : '') + (m.kind === 'plan' ? ' planmsg' : ''),
-    )
-    if (!same)
-      a.append(
-        make(
-          'small',
-          m.from +
-            (m.kind === 'plan' ? ' · plan' : m.kind === 'brief' ? ' · goal' : m.kind === 'note' ? ' · note' : m.title ? ' · ' + m.title : '') +
-            ' · ' +
-            roomTime(m.at),
-        ),
-      )
-    a.append(m.kind === 'plan' && m.plan ? planCard(m.plan, room) : messageBody(m.text))
-    thread.append(a)
-  }
-  if (roomPending === 'plan' || room.state === 'Planning')
-    thread.append(make('p', room.lead + ' is planning…', 'empty'))
-  if (bottom) thread.scrollTop = thread.scrollHeight
+  agents.append(
+    make(
+      'small',
+      'Agents work in their own sessions and don’t message each other. The coordinator plans, Fdera hands each agent its assignment and the results it depends on, and everything they say appears in the conversation.',
+      'hint teamhint',
+    ),
+  )
+  renderFilter(room)
+  renderFeed(room)
 }
 $('roomPlan').onclick = () => roomAction('plan')
 $('roomStart').onclick = reviewStart
 $('roomClose').onclick = closeRoom
-$('roomUnwatch').onclick = () => {
-  watching = null
-  renderRoom()
-}
 $('roomDelete').onclick = async () => {
   const room = roomList.find((r) => r.id === currentRoom)
   if (

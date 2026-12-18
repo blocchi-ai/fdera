@@ -1257,23 +1257,6 @@ dialog.modal:has(.review) {
   border-radius: 8px;
   padding: 8px;
 }
-/* Watching a session inside the room */
-.watchbar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 12px;
-  margin-bottom: 8px;
-  background: #1b3530;
-  border-radius: 10px;
-}
-.watchbar[hidden],
-.roomcompose[hidden] {
-  display: none;
-}
-.watchbar button {
-  margin-left: auto;
-}
 .roomagents {
   display: grid;
   gap: 6px;
@@ -1391,4 +1374,119 @@ dialog.modal:has(.roomform) {
 }
 .roomcard.elsewhere {
   opacity: 0.7;
+}
+
+/* Room conversation: everyone in one feed */
+.feedfilter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.chip {
+  --agent: #9eafbd;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  font-size: 12.5px;
+  border-radius: 999px;
+  background: #191e24;
+  border: 1px solid #2c373e;
+}
+.chip.active {
+  background: #22303a;
+  border-color: var(--agent);
+}
+.chip .dot,
+.roomagentcard .swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--agent);
+  flex: none;
+}
+.roomagentcard .swatch {
+  display: inline-block;
+  margin-right: 7px;
+  vertical-align: 1px;
+}
+.chip.busy .dot,
+#roomThread .live::before {
+  animation: pulse 1.2s ease-in-out infinite;
+}
+@keyframes pulse {
+  50% {
+    opacity: 0.25;
+  }
+}
+.roomagentcard {
+  cursor: pointer;
+}
+.roomagentcard:hover {
+  border-color: #3b4952;
+}
+.roomagentcard.watched {
+  outline: 1px solid var(--agent, #b59cff);
+}
+.teamhint {
+  display: block;
+  color: #8496a4;
+  font-size: 12px;
+  line-height: 1.5;
+  margin-top: 4px;
+}
+#roomThread article.agentmsg,
+#roomThread article.reportmsg {
+  border-left: 3px solid var(--agent);
+}
+#roomThread article.agentmsg > small,
+#roomThread article.reportmsg > small,
+#roomThread article.handoff > small {
+  color: var(--agent);
+}
+#roomThread article.handoff {
+  background: none;
+  border: 1px dashed #34414b;
+  padding: 6px 12px;
+  max-width: 70%;
+}
+#roomThread article.handoff details summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: #c3d0db;
+}
+#roomThread article.eventmsg {
+  background: none;
+  text-align: center;
+  color: #8496a4;
+  font-size: 12px;
+  max-width: none;
+  padding: 2px;
+}
+#roomThread .live {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+#roomThread .live::before {
+  content: '';
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--agent, #b59cff);
+}
+.clamp {
+  max-height: 260px;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(#000 75%, transparent);
+  mask-image: linear-gradient(#000 75%, transparent);
+}
+.clamp.open {
+  max-height: none;
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+#roomThread .more {
+  margin-top: 4px;
 }

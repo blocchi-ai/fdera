@@ -172,7 +172,12 @@ function parse(lines, id) {
     // Codex records the context it injects (AGENTS.md, environment) as
     // user messages; they are not part of the conversation.
     if (e.type === 'response_item' && m.role === 'user' && codexContext.test(body)) continue
-    if (body.trim()) messages.push({ role: m.role, body: body.slice(0, 32000) })
+    if (body.trim())
+      messages.push({
+        role: m.role,
+        body: body.slice(0, 32000),
+        ...(Date.parse(e.timestamp) ? { at: Date.parse(e.timestamp) } : {}),
+      })
   }
   return { messages: messages.slice(-80), cwd }
 }
@@ -201,7 +206,7 @@ function history(row) {
       const messages = []
       for (const item of db
         .prepare(
-          "SELECT item_json FROM thread_items WHERE thread_id=? AND item_type IN ('userMessage','agentMessage') ORDER BY rollout_ordinal DESC LIMIT 80",
+          "SELECT item_json, created_at_ms FROM thread_items WHERE thread_id=? AND item_type IN ('userMessage','agentMessage') ORDER BY rollout_ordinal DESC LIMIT 80",
         )
         .all(row.id)
         .reverse()) {
@@ -217,6 +222,7 @@ function history(row) {
           messages.push({
             role: m.type === 'userMessage' ? 'user' : 'assistant',
             body: body.slice(0, 32000),
+            ...(Number(item.created_at_ms) ? { at: Number(item.created_at_ms) } : {}),
           })
       }
       return { messages, cwd: row.cwd }
