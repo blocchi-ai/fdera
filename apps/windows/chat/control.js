@@ -265,81 +265,58 @@ function renderCapacity() {
   for (const name of metered) {
     const rec = reading(name),
       left = capacity(name)
-    const card = make('section', '', tone(left))
-    const top = make('div', '', 'bar')
+    const card = make('section', '', 'usagecard ' + tone(left))
+    const top = make('div', '', 'usagehead')
     top.append(
       make('h3', name),
+      make('strong', left === null ? '—' : Math.floor(left) + '%', 'pct'),
       make(
         'small',
-        left === null
-          ? 'Unknown'
-          : left <= 10
-            ? 'Reserved'
-            : left <= 25
-              ? 'Low'
-              : 'Available',
+        left === null ? 'Unknown' : left <= 10 ? 'Reserved' : left <= 25 ? 'Low' : 'Available',
         'signal',
       ),
     )
-    const ring = make('div', '', 'ring')
-    ring.style.setProperty('--fill', (left || 0) + '%')
-    ring.append(make('strong', left === null ? '—' : Math.floor(left) + '%'))
-    const lead = make('div', '', 'summary')
-    const info = make('div')
-    info.append(
-      make('small', left === null ? 'No fresh reading' : 'remaining'),
-      make('small', rec?.source || 'Unreported'),
-    )
-    lead.append(ring, info)
-    card.append(top, lead)
+    top.title = (rec?.source || 'Unreported') + (rec?.partial ? ' · only the visible limit is reported' : '')
+    card.append(top)
     const picker = modelPicker(name, modelFor(name), (id) => {
       setModel(name, id)
       renderCapacity()
     })
     picker.title = 'Model used for plans, assignments, resumed chats and clean-ups'
     card.append(picker)
-    if (rec?.partial)
-      card.append(make('small', 'Only the visible limit is reported.'))
     if (left !== null) {
+      const list = make('div', '', 'windows')
       for (const w of rec.windows) {
-        const line = make('div', '', 'bar window')
         const age = w.seen ? Date.now() - w.seen : 0
-        line.append(
-          make(
-            'span',
-            w.label +
-              (age > 900000
-                ? ' · as of ' +
-                  (age < 3600000
-                    ? Math.round(age / 60000) + 'm ago'
-                    : Math.round(age / 3600000) + 'h ago')
-                : ''),
-          ),
-          make('span', Math.floor(w.left) + '%'),
-        )
-        const track = make('div', '', 'track ' + tone(w.left))
+        const row = make('div', '', 'win ' + tone(w.left))
+        const label = make('span', w.label, 'label')
+        if (age > 900000)
+          label.title = 'As of ' + (age < 3600000 ? Math.round(age / 60000) + 'm ago' : Math.round(age / 3600000) + 'h ago')
+        const track = make('div', '', 'track')
         const bar = make('div')
         bar.style.width = w.left + '%'
         track.append(bar)
-        card.append(line, track)
-        if(w.reset){
-          const reset=make('div','','reset')
-          const remaining=make('strong', 'In '+timeUntilReset(w.reset))
-          remaining.dataset.reset=w.reset
-          const date=new Date(w.reset)
-          const when=date.toLocaleString(undefined,{weekday:'short',hour:'numeric',minute:'2-digit'})
-          reset.append(remaining,make('span',when))
-          reset.title='Resets '+date.toLocaleString()
-          card.append(reset)
-        }else if(!rec.manual)card.append(make('small','Reset time unavailable','reset'))
+        const when = make('span', '', 'when')
+        if (w.reset) {
+          when.textContent = 'In ' + timeUntilReset(w.reset)
+          when.dataset.reset = w.reset
+          when.title = 'Resets ' + new Date(w.reset).toLocaleString()
+        } else if (!rec.manual) {
+          when.textContent = '—'
+          when.title = 'Reset time unavailable'
+        }
+        row.append(label, track, make('span', Math.floor(w.left) + '%', 'num'), when)
+        list.append(row)
       }
+      card.append(list)
     } else
       card.append(
         make(
-          'p',
+          'small',
           name === 'Claude'
             ? 'Waiting for the Claude Desktop usage indicator. Keep Claude open.'
             : 'Refresh to check the provider CLI.',
+          'hint',
         ),
       )
     if (!usage[name] && name === 'Claude') {

@@ -63,12 +63,16 @@ function renderRoomStrip() {
   add.onclick = () => newRoomDialog()
   head.append(title, add)
   box.append(head)
+  // Every room is listed; rooms outside the selected project come last
+  // and say which project they run in.
   const scope = roots[0]?.toLowerCase()
-  const shown = roomList.filter((r) => !scope || r.project.toLowerCase().startsWith(scope))
+  const here = (r) => !scope || r.project.toLowerCase().startsWith(scope)
+  const shown = [...roomList.filter(here), ...roomList.filter((r) => !here(r))]
   if (!shown.length) return
   const list = make('div', '', 'roomlist')
   for (const r of shown) {
-    const b = make('button', '', 'roomcard ' + stateTone(r.state))
+    const b = make('button', '', 'roomcard ' + stateTone(r.state) + (here(r) ? '' : ' elsewhere'))
+    if (!here(r)) b.title = 'Runs in ' + r.project
     b.append(
       make('strong', r.name),
       make('small', roomBase(r.project) + ' · ' + r.agents.length + (r.agents.length === 1 ? ' agent' : ' agents')),
