@@ -194,11 +194,31 @@ function claudeReset(text,label,now){
 const recentMeters = new Map()
 function desktopReading(samples, now = Date.now(), meters = recentMeters) {
   for (const sample of samples) {
-    const match = sample.usage?.match(
+    // Older Claude Desktop: "Usage: 5-hour limit: 32%".
+    // Current: "Usage: 32% of 5-hour limit, Resets at 3:10 PM".
+    const older = sample.usage?.match(
       /^Usage: (5-hour limit|Weekly · all models|Weekly · Sonnet only): (\d+(?:\.\d+)?)%/,
     )
-    const label = match?.[1] || sample.label
-    const used = match ? Number(match[2]) : sample.used
+    const current = !older && sample.usage?.match(
+      /^Usage: (\d+(?:\.\d+)?)% of ([^,]+?)(?:,|$)/i,
+    )
+    const named = current?.[2]?.toLowerCase()
+    const label = older
+      ? older[1]
+      : current
+        ? /5.hour|session/.test(named)
+          ? '5-hour limit'
+          : /week/.test(named)
+            ? /sonnet/.test(named)
+              ? 'Weekly · Sonnet only'
+              : 'Weekly · all models'
+            : null
+        : sample.label
+    const used = older
+      ? Number(older[2])
+      : current
+        ? Number(current[1])
+        : sample.used
     if (
       !percent(used) ||
       !['5-hour limit', 'Weekly · all models', 'Weekly · Sonnet only'].includes(

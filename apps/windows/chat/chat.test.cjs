@@ -303,3 +303,17 @@ test('Antigravity model list ignores progress text and malformed lines', () => {
     [{ id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' }],
   )
 })
+test('Claude Desktop current usage wording is read with its reset time', () => {
+  const { desktopReading } = require('./coordinator.cjs')
+  const now = new Date(2026, 11, 18, 13, 0).getTime()
+  const r = desktopReading(
+    [{ usage: 'Usage: 32% of 5-hour limit, Resets at 3:10 PM' }, { usage: 'Usage: 18% of weekly limit, Resets Fri 7:53 AM' }],
+    now,
+    new Map(),
+  )
+  const short = r.windows.find((w) => w.label === '5 hours')
+  assert.equal(short.left, 68)
+  assert.equal(new Date(short.reset).getHours(), 15)
+  assert.equal(r.windows.find((w) => w.label === 'Weekly').left, 82)
+  assert.equal(r.partial, false)
+})
