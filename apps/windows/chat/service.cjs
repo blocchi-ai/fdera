@@ -444,8 +444,12 @@ async function coordinate({
           )
       }
       unique.add(key)
-      const left = coordinator.available(readings[r.provider] || manual)
-      if (left === null ? !allowUnknown : left <= 10)
+      // ChatGPT has no usage limit, so it is never held back for capacity.
+      const left =
+        r.provider === 'ChatGPT'
+          ? null
+          : coordinator.available(readings[r.provider] || manual)
+      if (r.provider !== 'ChatGPT' && (left === null ? !allowUnknown : left <= 10))
         throw Error('Check capacity for ' + r.provider + '. No plan sent.')
       return {
         key,

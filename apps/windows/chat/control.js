@@ -1,4 +1,7 @@
 const providers = ['Codex', 'Claude', 'Antigravity', 'ChatGPT']
+// Providers with usage limits. ChatGPT has none, so it is not tracked.
+const metered = ['Codex', 'Claude', 'Antigravity']
+const unmetered = (name) => name === 'ChatGPT'
 const manualReadings = {}
 // Model choice per provider. Empty means the provider's own default.
 let modelLists = {}
@@ -134,7 +137,7 @@ const tone = (left) =>
   left === null ? 'unknown' : left <= 10 ? 'low' : left <= 25 ? 'warn' : 'good'
 function showMeter(name) {
   const badge = $('meter')
-  badge.hidden = !providers.includes(name)
+  badge.hidden = !metered.includes(name)
   if (badge.hidden) return
   const n = capacity(name)
   badge.className = tone(n)
@@ -214,7 +217,7 @@ function renderCapacity() {
   $('query').disabled = checking
   const cards = $('capacity')
   cards.replaceChildren()
-  for (const name of providers) {
+  for (const name of metered) {
     const rec = reading(name),
       left = capacity(name)
     const card = make('section', '', tone(left))
@@ -244,16 +247,12 @@ function renderCapacity() {
     )
     lead.append(ring, info)
     card.append(top, lead)
-    if (name === 'ChatGPT') {
-      card.append(make('small', 'Choose the model in ChatGPT itself.', 'modelnote'))
-    } else {
-      const picker = modelPicker(name, modelFor(name), (id) => {
-        setModel(name, id)
-        renderCapacity()
-      })
-      picker.title = 'Model used for plans, assignments, resumed chats and clean-ups'
-      card.append(picker)
-    }
+    const picker = modelPicker(name, modelFor(name), (id) => {
+      setModel(name, id)
+      renderCapacity()
+    })
+    picker.title = 'Model used for plans, assignments, resumed chats and clean-ups'
+    card.append(picker)
     if (rec?.partial)
       card.append(make('small', 'Only the visible limit is reported.'))
     if (left !== null) {
@@ -285,12 +284,10 @@ function renderCapacity() {
           'p',
           name === 'Claude'
             ? 'Waiting for the Claude Desktop usage indicator. Keep Claude open.'
-            : name === 'ChatGPT'
-              ? 'Enter the remaining allowance for the model you plan to use.'
-              : 'Refresh to check the provider CLI.',
+            : 'Refresh to check the provider CLI.',
         ),
       )
-    if (!usage[name] && ['Claude', 'ChatGPT'].includes(name)) {
+    if (!usage[name] && name === 'Claude') {
       const edit = make('button', 'Set remaining %', 'link')
       edit.onclick = () => {
         editingProvider = name
@@ -378,7 +375,7 @@ function blocked(r) {
     if (terminals.has(r.key) || r.kind === 'background')
       return 'Already connected'
   }
-  const left = capacity(r.provider)
+  const left = unmetered(r.provider) ? null : capacity(r.provider)
   if (left !== null && left <= 10) return 'Reserved'
   return null
 }
@@ -470,7 +467,11 @@ $('plan').onclick = async () => {
         throw Error(
           'Remove unavailable, busy or reserved sessions before planning.',
         )
-      if (capacity(r.provider) === null && !$('allowUnknown').checked)
+      if (
+        !unmetered(r.provider) &&
+        capacity(r.provider) === null &&
+        !$('allowUnknown').checked
+      )
         throw Error(
           r.provider +
             ' has unknown capacity. Enter a reading or explicitly include unmetered sessions.',
@@ -560,6 +561,7 @@ function renderPlan() {
         return
       }
       if (
+        !unmetered(dest.provider) &&
         capacity(dest.provider) === null &&
         !(await dialogs.ask(
           'Usage is unknown',
