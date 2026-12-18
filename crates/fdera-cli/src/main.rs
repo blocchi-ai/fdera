@@ -100,6 +100,13 @@ fn main() -> Result<()> {
             let key=args.next().context("Missing unique session key")?;
             mcp::serve_session(Path::new(&repo),&provider,&key)?;
         }
+        Some("answer-stdin") => {
+            use std::io::Read;
+            let id=args.next().context("Missing request ID")?.parse()?;
+            let mut answer=String::new();
+            std::io::stdin().take(32001).read_to_string(&mut answer)?;
+            fdera_core::coordination::answer(id,&answer)?;
+        }
         Some("answer") => {
             let id=args.next().context("Missing request ID")?.parse()?;
             let answer=args.next().context("Missing answer")?;

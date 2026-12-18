@@ -805,9 +805,12 @@ name = "fdera-dashboard"
 version = "0.1.0"
 dependencies = [
  "fdera-core",
+ "raw-window-handle",
  "serde_json",
  "tauri-winres",
+ "windows 0.61.3",
  "windows-sys 0.61.2",
+ "wry",
 ]
 
 [[package]]

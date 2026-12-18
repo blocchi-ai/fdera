@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Fdera · Master queue</title>
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'"
+    />
+    <link rel="stylesheet" href="node_modules/@xterm/xterm/css/xterm.css" />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <section id="control" hidden>
+      <div class="bar">
+        <div>
+          <small id="projectLabel"></small>
+          <h1>Coordinator</h1>
+        </div>
+        <span id="updated"></span><button id="query">↻ Refresh usage</button>
+      </div>
+      <div id="capacity"></div>
+      <div class="legend">
+        Remaining capacity · Lowest window controls routing · 10% reserve ·
+        Readings expire after 15 minutes
+      </div>
+      <div id="manual" hidden>
+        <label id="manualLabel" for="percent"></label>
+        <input
+          id="percent"
+          type="number"
+          min="0"
+          max="100"
+          placeholder="0–100"
+        />
+        % left <button id="record">Save reading</button
+        ><button id="dismiss">Cancel</button>
+      </div>
+      <div class="desk">
+        <section>
+          <div class="bar">
+            <h2>Session team</h2>
+            <span id="chosen"></span>
+          </div>
+          <input
+            id="findWorker"
+            type="search"
+            placeholder="Find a title, project or app"
+            aria-label="Find sessions"
+          />
+          <div id="workers"></div>
+        </section>
+        <section>
+          <div class="bar">
+            <h2>Task brief</h2>
+            <label class="lead"
+              >Coordinator
+              <select id="lead">
+                <option>Codex</option>
+                <option>Claude</option>
+                <option>Antigravity</option>
+              </select></label
+            >
+          </div>
+          <label class="opt"
+            ><input type="checkbox" id="auto" checked /> Automatically submit
+            assignments</label
+          >
+          <textarea
+            id="brief"
+            maxlength="16000"
+            rows="4"
+            placeholder="What should the team accomplish? Include dependencies and any results from earlier work."
+          ></textarea>
+          <label class="opt"
+            ><input type="checkbox" id="allowUnknown" /> Include selected
+            sessions with unknown capacity</label
+          >
+          <div class="bar">
+            <button id="plan" class="accent">Create plan</button
+            ><button id="clearTeam">Clear team</button>
+          </div>
+          <p id="planStatus" role="status"></p>
+          <div id="assignments"></div>
+        </section>
+      </div>
+    </section>
+    <section id="worktrees" class="page" hidden>
+      <div class="bar">
+        <div>
+          <small id="treeScope" class="crumb"></small>
+          <h1>Worktrees</h1>
+        </div>
+        <span id="treeCount"></span>
+        <nav id="treeFilter" aria-label="Filter worktrees">
+          <button data-only="0" class="active">All</button
+          ><button data-only="1">Needs attention</button>
+        </nav>
+      </div>
+      <div id="trees"></div>
+    </section>
+    <section id="report" class="page" hidden>
+      <div class="bar">
+        <div>
+          <small class="crumb">Workspace report</small>
+          <h1 id="reportTitle"></h1>
+        </div>
+        <button id="reportClose">Close</button>
+      </div>
+      <div id="reportBody"></div>
+    </section>
+    <aside>
+      <small id="scope">All projects</small>
+      <div class="heading">
+        <h2 id="view">Master queue</h2>
+        <span id="count"></span>
+      </div>
+      <nav id="sources" aria-label="Filter by provider"></nav>
+      <input
+        type="search"
+        id="filter"
+        placeholder="Search sessions"
+        aria-label="Search sessions"
+      />
+      <div id="list"></div>
+      <button id="archives" hidden>Archived</button><small id="health"></small>
+    </aside>
+    <main>
+      <header>
+        <div>
+          <small id="tag"></small>
+          <h3 id="title">Select a session</h3>
+          <small id="path"></small>
+        </div>
+        <span id="meter" hidden></span><button hidden id="back">← Plan</button
+        ><button hidden id="archive">Archive</button
+        ><button id="next">Next →</button>
+      </header>
+      <section id="history"></section>
+      <div id="terminals" hidden></div>
+      <footer hidden id="tools">
+        <div id="notice"></div>
+        <div id="keys" hidden>
+          <button data-key="up">↑</button><button data-key="down">↓</button
+          ><button data-key="left">←</button><button data-key="right">→</button>
+          <button data-key="tab">Tab</button
+          ><button data-key="space">Toggle · Space</button
+          ><button data-key="esc">Esc</button
+          ><button data-key="enter" class="accent">Enter ↵</button>
+        </div>
+        <div id="compose" hidden>
+          <textarea
+            rows="2"
+            id="reply"
+            placeholder="Write a reply…"
+            aria-label="Reply"
+          ></textarea
+          ><button id="send" class="accent">Send reply</button>
+        </div>
+        <div class="line">
+          <button hidden id="picker">Insert /resume</button
+          ><button id="toggle" hidden>History</button
+          ><button id="resume" class="accent">Resume chat</button
+          ><button id="done">Mark reviewed</button>
+        </div>
+      </footer>
+    </main>
+    <script src="node_modules/@xterm/xterm/lib/xterm.js"></script>
+    <script src="node_modules/@xterm/addon-fit/lib/addon-fit.js"></script>
+    <script src="queue.js"></script>
+    <script src="node_modules/markdown-it/dist/browser/markdown-it.umd.min.js"></script>
+    <script src="dialog.js"></script>
+    <script src="bridge.js"></script>
+    <script src="ui.js"></script>
+    <script src="control.js"></script>
+    <script src="worktrees.js"></script>
+  </body>
+</html>

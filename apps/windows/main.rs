@@ -11,7 +11,10 @@ fn main() {
 }
 
 #[cfg(windows)]
+mod panel;
+#[cfg(windows)]
 mod dashboard {
+    use super::panel;
     use fdera_core::{recent,coordination, policy, projects, queue, release, workboard};
     use std::{
         cell::RefCell,
@@ -31,8 +34,71 @@ mod dashboard {
     const MINT: u32 = 0xc3e66b;
     const GOLD: u32 = 0x75bafa;
     const LILAC: u32 = 0xffbba9;
-    fn wide(s: &str) -> Vec<u16> {
+    pub(super) fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
+    }
+    /// Shows a task dialog with clearly labelled choices. Returns the 1-based
+    /// index of the chosen button, or 0 when the user cancels or closes it.
+    unsafe fn choose(hwnd: HWND, heading: &str, text: &str, buttons: &[&str], warn: bool) -> usize {
+        use windows_sys::Win32::UI::Controls::*;
+        let title = wide("Fdera");
+        let heading_w = wide(heading);
+        let text_w = wide(text);
+        let labels: Vec<Vec<u16>> = buttons.iter().map(|b| wide(b)).collect();
+        let items: Vec<TASKDIALOG_BUTTON> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| TASKDIALOG_BUTTON { nButtonID: 100 + i as i32, pszButtonText: l.as_ptr() })
+            .collect();
+        let mut config = TASKDIALOGCONFIG {
+            cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+            hwndParent: hwnd,
+            dwFlags: TDF_ALLOW_DIALOG_CANCELLATION
+                | TDF_POSITION_RELATIVE_TO_WINDOW
+                | if buttons.len() > 1 { TDF_USE_COMMAND_LINKS } else { 0 },
+            dwCommonButtons: if buttons.is_empty() { TDCBF_OK_BUTTON } else { TDCBF_CANCEL_BUTTON },
+            pszWindowTitle: title.as_ptr(),
+            pszMainInstruction: heading_w.as_ptr(),
+            pszContent: text_w.as_ptr(),
+            cButtons: items.len() as u32,
+            pButtons: items.as_ptr(),
+            nDefaultButton: if buttons.is_empty() { IDOK } else { IDCANCEL },
+            cxWidth: 300,
+            ..Default::default()
+        };
+        if warn {
+            config.Anonymous1.pszMainIcon = TD_WARNING_ICON;
+        }
+        let mut pressed = 0;
+        if TaskDialogIndirect(&config, &mut pressed, null_mut(), null_mut()) >= 0 {
+            return if pressed >= 100 { (pressed - 99) as usize } else { 0 };
+        }
+        // Common controls v6 unavailable: fall back to a message box and a labelled menu.
+        let body = format!("{heading}\n\n{text}");
+        if buttons.is_empty() {
+            MessageBoxW(hwnd, wide(&body).as_ptr(), title.as_ptr(), MB_OK);
+            return 0;
+        }
+        if MessageBoxW(hwnd, wide(&body).as_ptr(), title.as_ptr(), MB_OKCANCEL | MB_DEFBUTTON2) != IDOK {
+            return 0;
+        }
+        if buttons.len() == 1 { 1 } else { menu(hwnd, buttons) }
+    }
+    /// Informational dialog with a short heading and the detail below it.
+    unsafe fn notify(hwnd: HWND, heading: &str, text: &str) {
+        choose(hwnd, heading, text, &[], false);
+    }
+    /// One labelled confirm button plus Cancel.
+    unsafe fn confirm(hwnd: HWND, heading: &str, text: &str, action: &str, warn: bool) -> bool {
+        choose(hwnd, heading, text, &[action], warn) == 1
+    }
+    /// Sends the current repository inventory to the Worktrees page.
+    fn push_worktrees(state: &State) {
+        if state.chat.as_deref() == Some("worktrees") {
+            if let Ok(v) = serde_json::to_value(&state.data) {
+                panel::post(serde_json::json!(["worktrees", v]));
+            }
+        }
     }
     fn settings() -> std::path::PathBuf {
         std::env::current_exe()
@@ -52,7 +118,6 @@ mod dashboard {
         Filter(bool),
         Inbox,
         Board,
-        Worktrees,
         WorkItem(i64),
         NewItem(String), Recent, Provider(usize), Coordination,
         ReleaseEvidence(String),
@@ -63,7 +128,7 @@ mod dashboard {
         Save,
         Cancel,
         Scroll(i32),
-        Details(String),
+        Details(String), Chat(String),
     }
     #[derive(Default)]
     struct State {
@@ -75,6 +140,7 @@ mod dashboard {
         dirty: bool,
         inbox: bool,
         editing: bool,
+        chat: Option<String>,
         answer_question: Option<i64>,
         correction:Option<i64>,retry:Option<String>,new_item:Option<String>,
         loading_history:bool,
@@ -90,7 +156,7 @@ mod dashboard {
     static REPORT: Mutex<Option<(String,String)>> = Mutex::new(None);
     unsafe fn report(hwnd: HWND, title: &'static str, job: impl FnOnce() -> String + Send + 'static) {
         if let Some(active)=STATE.with(|s|s.borrow().report_busy){
-            MessageBoxW(hwnd,wide(&format!("{active} is still running. No new action started. Try again when it finishes.")).as_ptr(),wide("Fdera").as_ptr(),MB_OK);
+            notify(hwnd,&format!("{} is still running",active.trim_start_matches("Fdera · ")),"No new action started. Try again when it finishes.");
             return;
         }
         STATE.with(|s|s.borrow_mut().report_busy=Some(title));
@@ -218,28 +284,20 @@ mod dashboard {
             .iter()
             .filter(|r| inbox.contains(&r.id) && !r.deferred && r.state == "pending")
             .count();
+        let pane=state.chat.as_deref();
+        c.text(28,79,180,12,DIM,true,"CONVERSATIONS");
         for (i, (label, active, action)) in [
-            (
-                "Work board".to_owned(),
-                !state.inbox && !state.worktrees && !state.recent,
-                Action::Board,
-            ),
-            (
-                "Worktrees".to_owned(),
-                state.worktrees,
-                Action::Worktrees,
-            ),
-            (
-                format!("Inbox     {pending} pending"),
-                state.inbox,
-                Action::Inbox,
-            ),
-            ("Recent sessions".to_owned(),state.recent,Action::Recent),
+            ("Coordinator".to_owned(),pane==Some("control"),Action::Chat("control".into())),
+            (if panel::waiting()>0{format!("Master queue    {}",panel::waiting())}else{"Master queue".to_owned()},pane==Some("queue"),Action::Chat("queue".into())),
+            ("Sessions".to_owned(),pane.is_some()&&!matches!(pane,Some("queue"|"control"|"worktrees"|"report"))||state.recent,Action::Chat("sessions".into())),
+            ("Work board".to_owned(),pane.is_none()&&!state.inbox&&!state.worktrees&&!state.recent,Action::Board),
+            ("Worktrees".to_owned(),pane==Some("worktrees"),Action::Chat("worktrees".into())),
+            (format!("Inbox     {pending} pending"),pane.is_none()&&state.inbox,Action::Inbox),
         ]
         .into_iter()
         .enumerate()
         {
-            let y = 98 + i as i32 * 47;
+            let y = 100 + i as i32 * 39 + if i>=3 {29}else{0};
             if active {
                 c.rect(14, y, 194, 40, 0x3b3626, 16);
             }
@@ -254,14 +312,15 @@ mod dashboard {
             );
             hit(state, 14, y, 194, 40, action);
         }
-        c.text(30,295,166,15,if state.report_busy.is_some(){GOLD}else{WHITE},true,&state.report_busy.map(|t|format!("{}…",t.split(" · ").last().unwrap_or(t))).unwrap_or_else(||"Cleanup preview".into()));
-        if state.report_busy.is_none(){hit(state,14,284,194,40,Action::CleanupPreview);}
-        c.text(28,338,178,12,DIM,true,"PROJECT FILTER");
-        c.text(30,363,166,15,if scope.is_none(){MINT}else{WHITE},true,"All projects");
-        hit(state,14,354,194,36,Action::Select(None));
+        c.text(28,221,180,12,DIM,true,"WORKSPACE");
+        c.text(30,374,166,15,if state.report_busy.is_some(){GOLD}else{WHITE},true,&state.report_busy.map(|t|format!("{}…",t.split(" · ").last().unwrap_or(t))).unwrap_or_else(||"Cleanup preview".into()));
+        if state.report_busy.is_none(){hit(state,14,365,194,36,Action::CleanupPreview);}
+        c.text(28,406,178,12,DIM,true,"PROJECT FILTER");
+        c.text(30,429,166,15,if scope.is_none(){MINT}else{WHITE},true,"All projects");
+        hit(state,14,422,194,36,Action::Select(None));
 
         for (i, p) in state.data.projects.iter().enumerate() {
-            let y=391+i as i32*38;
+            let y=459+i as i32*35;
             if y > height - 115 {
                 break;
             }
@@ -292,6 +351,14 @@ mod dashboard {
         }
         c.text(28, height - 54, 175, 15, MINT, true, "+   Edit projects");
         hit(state, 16, height - 65, 190, 42, Action::Edit);
+        if state.chat.is_some(){
+            BitBlt(screen,0,0,222,height,dc,0,0,SRCCOPY);
+            SelectObject(dc,old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            EndPaint(hwnd,&ps);
+            return;
+        }
         let x = 254;
         let w = width - x - 32;
         c.text(x, 25, w - 150, 12, DIM, true, &format!("PROJECT  /  {}",scope.as_deref().and_then(|s|s.rsplit('/').next()).unwrap_or("All projects")));
@@ -450,8 +517,8 @@ mod dashboard {
                     let title=if r.title.is_empty(){r.id.clone()}else{r.title.split_whitespace().collect::<Vec<_>>().join(" ")};
                     let age=recent::age(r.time);
                     let path=format!("{}  ·  {path}",r.signal);
-                    let detail=format!("{} · {}\n{}\n\n{}\n{}\n\nLocal history only. This does not confirm an open window or running agent.",r.app,age,title,path,r.id);
-                    entries.push((title,path,age,r.app.into(),if r.app==recent::APPS[0]{MINT}else if r.app==recent::APPS[1]{GOLD}else{LILAC},Action::Details(detail)));
+                    let detail=format!("{}:{}",if r.app==recent::APPS[1]{"claude"}else if r.app==recent::APPS[2]{"codex"}else{"antigravity"},r.id);
+                    entries.push((title,path,age,r.app.into(),if r.app==recent::APPS[0]{MINT}else if r.app==recent::APPS[1]{GOLD}else{LILAC},Action::Chat(detail)));
                 }
             } else if !state.inbox && !state.worktrees {
                 for error in &state.board.errors { if scope.as_ref().is_some_and(|s|!error.starts_with(s)){continue}
@@ -614,6 +681,13 @@ mod dashboard {
     }
     unsafe fn perform(hwnd: HWND, action: Action) {
         let editor = GetDlgItem(hwnd, 1);
+        if matches!(action,Action::Board|Action::Inbox|Action::Edit|Action::Recent){
+            if STATE.with(|s|s.borrow_mut().chat.take().is_some()){ panel::hide(); }
+        }
+        if let Action::Select(ref path)=action{
+            let pane=STATE.with(|s|{let mut s=s.borrow_mut();s.selected=path.clone();s.chat.clone()});
+            if let Some(key)=pane{return perform(hwnd,Action::Chat(key))}
+        }
         match action {
             Action::Refresh => refresh(hwnd),
             Action::NewItem(path)=>{
@@ -644,15 +718,42 @@ mod dashboard {
                 let paths=STATE.with(|s|s.borrow().selected.clone()).map(|p|vec![p]).unwrap_or_else(saved);
                 report(hwnd,"Fdera · Cleanup preview",move || release::cleanup(&paths).summary());
             }
+            Action::Chat(key) => {
+                let scope=STATE.with(|s|{
+                    let s=s.borrow();
+                    let mut paths=Vec::new();
+                    if let Some(root)=&s.selected{
+                        paths.push(root.clone());
+                        paths.extend(s.data.projects.iter().filter(|g|&g.path==root).flat_map(|g|g.trees.iter()).filter_map(|t|t["worktree"].as_str().map(str::to_owned)));
+                    }
+                    paths
+                });
+                let trees=key=="worktrees";
+                match panel::show(hwnd,&key,scope){
+                    Ok(())=>{
+                        STATE.with(|s|{let mut s=s.borrow_mut();s.chat=Some(key);s.recent=false;push_worktrees(&s);});
+                        if trees{refresh(hwnd);}
+                    }
+                    Err(e)=>{
+                        notify(hwnd,"Conversation pane unavailable",&e.to_string());
+                        if trees{STATE.with(|s|{let mut s=s.borrow_mut();s.worktrees=true;s.inbox=false;s.recent=false;});}
+                        else{perform(hwnd,Action::Recent);}
+                    }
+                }
+            }
             Action::Details(detail) => {
-                MessageBoxW(hwnd, wide(&detail).as_ptr(), wide("Fdera").as_ptr(), MB_OK);
+                if panel::report(hwnd,"Details",&detail).is_ok(){
+                    STATE.with(|s|s.borrow_mut().chat=Some("report".into()));
+                }else{
+                    notify(hwnd,"Details",&detail);
+                }
             }
             Action::ReleasePlan(path) => {
-                let choice=MessageBoxW(hwnd,wide("Yes: prepare a configured Test/Staging deployment request. No: ask an agent for a read-only release plan. Cancel: do nothing. No deployment occurs in this step.").as_ptr(),wide("Fdera · Deploy request").as_ptr(),MB_YESNOCANCEL | MB_DEFBUTTON3);
-                if choice==IDYES {
-                    let env=MessageBoxW(hwnd,wide("Yes: Staging. No: Test. Cancel: do nothing. A reviewed local policy is required.").as_ptr(),wide("Fdera · Environment").as_ptr(),MB_YESNOCANCEL | MB_DEFBUTTON3);
-                    if env==IDYES||env==IDNO {
-                        let environment=if env==IDYES {"staging"}else{"test"};
+                let choice=choose(hwnd,"Plan a deployment",&format!("{path}\n\nNothing is deployed in this step."),&["Prepare a deployment request\nFor a configured Test or Staging environment. You review it in Inbox.","Ask an agent for a release plan\nRead-only assessment. No deployment, merge or migration."],false);
+                if choice==1 {
+                    let env=choose(hwnd,"Which environment?","A reviewed local deployment policy is required.",&["Staging","Test"],false);
+                    if env==1||env==2 {
+                        let environment=if env==1 {"staging"}else{"test"};
                         report(hwnd,"Fdera · Deployment preflight",move || {
                             policy::prepare(std::path::Path::new(&path),environment)
                                 .map(|id|format!("Request #{id} prepared. Open Inbox to review the exact SHA, workflow and policy. Approval alone does not dispatch."))
@@ -661,20 +762,17 @@ mod dashboard {
                     }
                     return;
                 }
-                if choice!=IDNO{return;}
-                let question=format!("Project: {path}\nRequest a READ-ONLY release preflight. No deployment, merge or migration will be executed.\n\nYes: staging. No: production. Cancel: do nothing.");
-                let choice=MessageBoxW(hwnd,wide(&question).as_ptr(),wide("Fdera · Plan deploy").as_ptr(),MB_YESNOCANCEL | MB_DEFBUTTON3);
-                if choice == IDYES || choice == IDNO {
-                    let environment=if choice==IDYES {"staging"} else {"production"};
-                    let question=format!("Prepare {environment} release assessment?\nYes: Claude. No: Codex. Cancel: do nothing.");
-                    let recipient=MessageBoxW(hwnd,wide(&question).as_ptr(),wide("Fdera · Recipient").as_ptr(),MB_YESNOCANCEL | MB_DEFBUTTON3);
-                    if recipient==IDYES || recipient==IDNO {
-                        let target=if recipient==IDYES {"claude"} else {"codex"};
-                        let message=match workboard::request_release_plan(&path,environment,target) {
-                            Ok(id)=>format!("Release assessment #{id} queued. Approve in Inbox. This is planning only, not a deployment."),
-                            Err(e)=>e.to_string(),
+                if choice!=2{return;}
+                let choice=choose(hwnd,"Release plan for which environment?",&format!("{path}\n\nRead-only preflight. No deployment, merge or migration will be executed."),&["Staging","Production"],false);
+                if choice == 1 || choice == 2 {
+                    let environment=if choice==1 {"staging"} else {"production"};
+                    let recipient=choose(hwnd,&format!("Who should prepare the {environment} assessment?"),"The request waits in Inbox for your approval.",&["Claude","Codex"],false);
+                    if recipient==1 || recipient==2 {
+                        let target=if recipient==1 {"claude"} else {"codex"};
+                        match workboard::request_release_plan(&path,environment,target) {
+                            Ok(id)=>notify(hwnd,&format!("Release assessment #{id} queued"),"Approve it in Inbox. This is planning only, not a deployment."),
+                            Err(e)=>notify(hwnd,"Release assessment not queued",&e.to_string()),
                         };
-                        MessageBoxW(hwnd,wide(&message).as_ptr(),wide("Fdera").as_ptr(),MB_OK);
                         refresh(hwnd);
                     }
                 }
@@ -698,30 +796,32 @@ mod dashboard {
                     let details=format!("Item #{id} · {}\nObjective: {}\nDependencies: {}\nBlockers: {}\nPending decisions: {}\n{}\n\nRecent evidence (reported, unverified):\n{}",e.group.as_deref().unwrap_or(&i.project),if e.objective.is_empty(){&i.title}else{&e.objective},e.dependencies.join(", "),e.blockers.join(", "),e.pending,details,e.timeline.join("\n"));
                     let details=format!("{details}\n\nRecent instructions:\n{}",history.chars().take(3500).collect::<String>());
                     let unavailable=i.stale||STATE.with(|s|s.borrow().busy);
-                    let prompt = if unavailable { format!("{details}\n\nRefresh or review stale evidence before sending commands.") } else { format!("{details}\n\nYes: choose an agent task. No: send instruction to an assigned session. Cancel: leave unchanged.") };
-                    let choice = MessageBoxW(hwnd,wide(&prompt).as_ptr(),wide("Fdera · Work item").as_ptr(),if unavailable { MB_OK } else { MB_YESNOCANCEL | MB_DEFBUTTON3 });
-                    if !unavailable && choice == IDNO {
+                    let choice = if unavailable {
+                        notify(hwnd,&i.title,&format!("{details}\n\nRefresh or review stale evidence before sending commands."));0
+                    } else {
+                        choose(hwnd,&i.title,&details,&["Ask an agent to do something…\nReview, plan, test, CI retry or rollback","Send an instruction…\nTo a session already assigned to this item"],false)
+                    };
+                    if !unavailable && choice == 2 {
                         match coordination::recipients(id) {
                             Ok(recipients) if !recipients.is_empty()=>{
                                 let options=recipients.iter().map(|r|format!("{} · {} · {}{}",r.id,r.label,r.role,if r.stale {" (heartbeat stale)"} else {""})).collect::<Vec<_>>().join("\n");
-                                let message=format!("Choose a recipient ID from this list:\n{options}\n\nEnter the ID on the first line and instruction on subsequent lines. Messages are polled, not injected into the provider.");
-                                if MessageBoxW(hwnd,wide(&message).as_ptr(),wide("Fdera · Recipient").as_ptr(),MB_OKCANCEL | MB_DEFBUTTON2)==IDOK {
+                                let message=format!("{options}\n\nIn the editor, put the session ID on the first line and the instruction below it. Messages are polled, not injected into the provider.");
+                                if confirm(hwnd,"Assigned sessions",&message,"Write instruction",false) {
                                     STATE.with(|s|{let mut s=s.borrow_mut();s.editing=true;s.instruction_item=Some(id);s.answer_question=None;});
                                     let initial=if recipients.len()==1 {format!("{}\r\n",recipients[0].id)} else {String::new()};
                                     SetWindowTextW(editor,wide(&initial).as_ptr());ShowWindow(editor,SW_SHOW);
                                 }
                             }
-                            Ok(_)=>{MessageBoxW(hwnd,wide("No assigned cooperative sessions for this work item.").as_ptr(),wide("Fdera").as_ptr(),MB_OK);}
-                            Err(e)=>{MessageBoxW(hwnd,wide(&e.to_string()).as_ptr(),wide("Fdera").as_ptr(),MB_OK);}
+                            Ok(_)=>notify(hwnd,"No assigned sessions","No cooperative sessions are assigned to this work item."),
+                            Err(e)=>notify(hwnd,"Sessions unavailable",&e.to_string()),
                         }
-                    } else if !unavailable && choice==IDYES {
+                    } else if !unavailable && choice==1 {
                         let intent=match menu(hwnd,&["Review","Delegate planning","Plan tests","Assess CI retry","Propose rollback"]){1=>"review",2=>"delegate",3=>"tests",4=>"retry_ci",5=>"rollback",_=>return};
                         let target=match menu(hwnd,&["Claude","Codex","Antigravity","ChatGPT"]){1=>"claude",2=>"codex",3=>"antigravity",4=>"chatgpt",_=>return};
-                        let message=match workboard::request_task(id,target,intent) {
-                            Ok(n)=>format!("{intent} request #{n} queued. Approve it in Inbox; recipient must poll the handoff."),
-                            Err(e)=>e.to_string(),
+                        match workboard::request_task(id,target,intent) {
+                            Ok(n)=>notify(hwnd,&format!("Request #{n} queued"),"Approve it in Inbox. The recipient picks it up when it polls."),
+                            Err(e)=>notify(hwnd,"Request not queued",&e.to_string()),
                         };
-                        MessageBoxW(hwnd,wide(&message).as_ptr(),wide("Fdera").as_ptr(),MB_OK);
                         refresh(hwnd);
                     }
                 }
@@ -733,11 +833,11 @@ mod dashboard {
                 if STATE.with(|cell|cell.borrow().requests.iter().any(|r|r.id==id&&r.kind=="validation"&&r.state=="approved")){
                     match fdera_core::checks::confirmation(id){
                         Ok((message,sha))=>{
-                            if MessageBoxW(hwnd,wide(&message).as_ptr(),wide("Fdera · Confirm validation").as_ptr(),MB_OKCANCEL|MB_DEFBUTTON2|MB_ICONWARNING)==IDOK {
+                            if confirm(hwnd,"Run validation?",&message,"Run validation",true) {
                                 report(hwnd,"Fdera · Validation dispatch",move||fdera_core::checks::dispatch(id,&sha).unwrap_or_else(|e|e.to_string()));
                             }
                         }
-                        Err(e)=>{MessageBoxW(hwnd,wide(&e.to_string()).as_ptr(),wide("Validation unavailable").as_ptr(),MB_OK);}
+                        Err(e)=>notify(hwnd,"Validation unavailable",&e.to_string()),
                     }
                     return;
                 }
@@ -745,8 +845,8 @@ mod dashboard {
                 if deployment {
                     match policy::status(id) {
                         Ok(d) if d.approval_state=="approved"&&d.dispatch_state=="not_dispatched"=>{
-                            let message=format!("Request #{}\nRepository: {}\nEnvironment: {}\nBranch: {}\nExact candidate SHA: {}\n\nHave you reviewed migrations and dependencies for this exact commit, and do you authorize dispatch? Checks, policy and SHA will be revalidated. This triggers a real configured GitHub workflow. Cancel leaves it unchanged.",d.request_id,d.repo,d.environment,d.branch,d.candidate_sha);
-                            if MessageBoxW(hwnd,wide(&message).as_ptr(),wide("Fdera · Confirm workflow dispatch").as_ptr(),MB_OKCANCEL|MB_DEFBUTTON2|MB_ICONWARNING)==IDOK {
+                            let message=format!("Request #{}\nRepository: {}\nEnvironment: {}\nBranch: {}\nCommit: {}\n\nOnly continue if you have reviewed migrations and dependencies for this exact commit. Checks, policy and commit are revalidated first. This triggers a real GitHub workflow.",d.request_id,d.repo,d.environment,d.branch,d.candidate_sha);
+                            if confirm(hwnd,&format!("Deploy to {}?",d.environment),&message,"Dispatch workflow",true) {
                                 report(hwnd,"Fdera · Workflow dispatch",move || {
                                     policy::dispatch(id,&d.candidate_sha,true).and_then(|v|Ok(serde_json::to_string_pretty(&v)?))
                                         .unwrap_or_else(|e|format!("Dispatch blocked or outcome unknown: {e}"))
@@ -761,7 +861,7 @@ mod dashboard {
                             });
                             return;
                         }
-                        Err(e)=>{MessageBoxW(hwnd,wide(&e.to_string()).as_ptr(),wide("Fdera · Deployment unavailable").as_ptr(),MB_OK);return;}
+                        Err(e)=>{notify(hwnd,"Deployment unavailable",&e.to_string());return;}
                         _=>{}
                     }
                 }
@@ -791,12 +891,12 @@ mod dashboard {
                         let choices=if is_question{vec!["View question and decide","Defer for one hour","Request clarification…"]}else{vec!["View request and decide","Defer for one hour"]};
                         match menu(hwnd,&choices){
                             3=>{
-                                if MessageBoxW(hwnd,wide(&format!("{message}\n\nAsk the originating session to resubmit with scope, risks, options and a recommendation? This closes this question without approval.")).as_ptr(),wide("Clarify").as_ptr(),MB_OKCANCEL|MB_DEFBUTTON2)==IDOK{
-                                    if let Err(e)=coordination::clarify(id){MessageBoxW(hwnd,wide(&e.to_string()).as_ptr(),wide("Fdera").as_ptr(),MB_OK);}
+                                if confirm(hwnd,"Ask for clarification?",&format!("{message}\n\nThe originating session is asked to resubmit with scope, risks, options and a recommendation. This closes the question without approval."),"Request clarification",false){
+                                    if let Err(e)=coordination::clarify(id){notify(hwnd,"Clarification not sent",&e.to_string());}
                                     refresh(hwnd);
                                 } return;
                             }
-                            1=>{},2=>{if let Err(e)=queue::defer(id){MessageBoxW(hwnd,wide(&e.to_string()).as_ptr(),wide("Fdera").as_ptr(),MB_OK);}refresh(hwnd);return;},_=>return
+                            1=>{},2=>{if let Err(e)=queue::defer(id){notify(hwnd,"Could not defer",&e.to_string());}refresh(hwnd);return;},_=>return
                         }
                     }
                     if is_question {
@@ -807,42 +907,26 @@ mod dashboard {
                         }
                     }
                     if pending && is_question {
-                        message.push_str("\n\nYes: write a response. No: reject the request. Cancel: leave pending.");
-                        let choice=MessageBoxW(hwnd,wide(&message).as_ptr(),wide("Fdera · Agent question").as_ptr(),MB_YESNOCANCEL | MB_DEFBUTTON3);
-                        if choice==IDYES {
+                        let choice=choose(hwnd,"An agent is asking",&message,&["Write a response…","Reject the question"],false);
+                        if choice==1 {
                             STATE.with(|s| {let mut s=s.borrow_mut();s.editing=true;s.answer_question=Some(id);s.instruction_item=None;});
                             SetWindowTextW(editor,wide("").as_ptr());
                             ShowWindow(editor,SW_SHOW);
-                        } else if choice==IDNO {
+                        } else if choice==2 {
                             if let Err(e)=queue::decide(id,false) {
-                                MessageBoxW(hwnd,wide(&e.to_string()).as_ptr(),wide("Fdera").as_ptr(),MB_OK);
+                                notify(hwnd,"Could not reject",&e.to_string());
                             }
                             refresh(hwnd);
                         }
                     } else {
-                    if pending {
-                        message.push_str(
-                            "\nApprove this request? No rejects it. Cancel leaves it pending.",
-                        );
-                    }
-                    let choice = MessageBoxW(
-                        hwnd,
-                        wide(&message).as_ptr(),
-                        wide("Fdera  ·  Inbox").as_ptr(),
-                        if pending {
-                            MB_YESNOCANCEL | MB_DEFBUTTON3
-                        } else {
-                            MB_OK
-                        },
-                    );
-                    if pending && (choice == IDYES || choice == IDNO) {
-                        if let Err(e) = queue::decide(id, choice == IDYES) {
-                            MessageBoxW(
-                                hwnd,
-                                wide(&e.to_string()).as_ptr(),
-                                wide("Fdera").as_ptr(),
-                                MB_OK,
-                            );
+                    let choice = if pending {
+                        choose(hwnd,"Approve this request?",&message,&["Approve","Reject"],false)
+                    } else {
+                        notify(hwnd,&format!("Request #{id}"),&message);0
+                    };
+                    if pending && (choice == 1 || choice == 2) {
+                        if let Err(e) = queue::decide(id, choice == 1) {
+                            notify(hwnd,"Decision not saved",&e.to_string());
                         }
                         refresh(hwnd);
                     }
@@ -866,7 +950,7 @@ mod dashboard {
                         let value=String::from_utf16_lossy(&buf[..len as usize]);
                         let (op,key)=value.trim().split_once(' ').unwrap_or((value.trim(),""));
                         if let Err(e)=fdera_core::domain::link(item,op,key.trim()){
-                            MessageBoxW(hwnd,wide(&e.to_string()).as_ptr(),wide("Cannot edit links").as_ptr(),MB_OK);return;
+                            notify(hwnd,"Cannot edit links",&e.to_string());return;
                         }
                         refresh(hwnd);
                     }
@@ -878,7 +962,7 @@ mod dashboard {
                     if matches!(action,Action::Save){
                         let mut buf=vec![0u16;GetWindowTextLengthW(editor) as usize+1];
                         let len=GetWindowTextW(editor,buf.as_mut_ptr(),buf.len() as i32);
-                        let Ok(id)=String::from_utf16_lossy(&buf[..len as usize]).trim().parse::<u64>() else{MessageBoxW(hwnd,wide("Expected a numeric run ID").as_ptr(),wide("Fdera").as_ptr(),MB_OK);return;};
+                        let Ok(id)=String::from_utf16_lossy(&buf[..len as usize]).trim().parse::<u64>() else{notify(hwnd,"Enter a run ID","Expected the numeric ID of the failed workflow run.");return;};
                         report(hwnd,"Fdera · Retry preflight",move||fdera_core::checks::prepare(std::path::Path::new(&path),Some(id)).map(|n|format!("Review request #{n} in Inbox. No retry started.")).unwrap_or_else(|e|e.to_string()));
                     }
                     STATE.with(|s|{let mut s=s.borrow_mut();s.editing=false;s.retry=None;});
@@ -896,7 +980,7 @@ mod dashboard {
                         let objective=lines.collect::<Vec<_>>().join("\n");
                         let key=format!("ui-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
                         if let Err(e)=fdera_core::domain::create(std::path::Path::new(&path),&key,"task",stream,title,&objective){
-                            MessageBoxW(hwnd,wide(&e.to_string()).as_ptr(),wide("Cannot create item").as_ptr(),MB_OK);return;
+                            notify(hwnd,"Cannot create item",&e.to_string());return;
                         }
                         refresh(hwnd);
                     }
@@ -910,21 +994,21 @@ mod dashboard {
                         let len=GetWindowTextW(editor,buf.as_mut_ptr(),buf.len() as i32);
                         let input=String::from_utf16_lossy(&buf[..len as usize]);
                         let Some((first,body))=input.split_once('\n') else {
-                            MessageBoxW(hwnd,wide("Enter session ID on line one and an instruction below.").as_ptr(),wide("Fdera").as_ptr(),MB_OK);return;
+                            notify(hwnd,"Add the instruction","Put the session ID on the first line and the instruction below it.");return;
                         };
                         let Ok(session)=first.trim().parse::<i64>() else {
-                            MessageBoxW(hwnd,wide("Invalid session ID").as_ptr(),wide("Fdera").as_ptr(),MB_OK);return;
+                            notify(hwnd,"Invalid session ID","The first line must be the numeric session ID.");return;
                         };
                         let recipient=match coordination::recipients(item) {
                             Ok(rows)=>rows.into_iter().find(|r|r.id==session),
-                            Err(e)=>{MessageBoxW(hwnd,wide(&e.to_string()).as_ptr(),wide("Fdera").as_ptr(),MB_OK);return;}
+                            Err(e)=>{notify(hwnd,"Sessions unavailable",&e.to_string());return;}
                         };
-                        let Some(r)=recipient else {MessageBoxW(hwnd,wide("Session no longer assigned").as_ptr(),wide("Fdera").as_ptr(),MB_OK);return;};
+                        let Some(r)=recipient else {notify(hwnd,"Session no longer assigned","Choose another session.");return;};
                         let question=format!("Queue instruction to {} (session {}){}?\n\n{}\n\nThis is a message, not permission to bypass provider or project safeguards.",r.label,r.id,if r.stale {" · heartbeat stale"} else {""},body.trim());
-                        if MessageBoxW(hwnd,wide(&question).as_ptr(),wide("Fdera · Confirm recipient").as_ptr(),MB_OKCANCEL | MB_DEFBUTTON2)!=IDOK{return;}
+                        if !confirm(hwnd,&format!("Send to {}?",r.label),&question,"Queue instruction",false){return;}
                         match coordination::send_instruction(item,session,body.trim()){
-                            Ok(id)=>{MessageBoxW(hwnd,wide(&format!("Instruction #{id} queued. Await recipient polling.")).as_ptr(),wide("Fdera").as_ptr(),MB_OK);}
-                            Err(e)=>{MessageBoxW(hwnd,wide(&e.to_string()).as_ptr(),wide("Fdera").as_ptr(),MB_OK);return;}
+                            Ok(id)=>notify(hwnd,&format!("Instruction #{id} queued"),"The session picks it up when it next polls."),
+                            Err(e)=>{notify(hwnd,"Instruction not queued",&e.to_string());return;}
                         }
                     }
                     ShowWindow(editor,SW_HIDE);
@@ -938,7 +1022,7 @@ mod dashboard {
                         let len=GetWindowTextW(editor,buf.as_mut_ptr(),buf.len() as i32);
                         let input=String::from_utf16_lossy(&buf[..len as usize]);
                         if let Err(e)=coordination::answer(id,&input) {
-                            MessageBoxW(hwnd,wide(&e.to_string()).as_ptr(),wide("Answer failed").as_ptr(),MB_OK);
+                            notify(hwnd,"Answer not sent",&e.to_string());
                             return;
                         }
                         refresh(hwnd);
@@ -958,24 +1042,14 @@ mod dashboard {
                         .filter(|s| !s.is_empty())
                         .collect();
                     if paths.iter().any(|p| !std::path::Path::new(p).is_absolute()) {
-                        MessageBoxW(
-                            hwnd,
-                            wide("Use one absolute path per line.").as_ptr(),
-                            wide("Fdera").as_ptr(),
-                            MB_OK,
-                        );
+                        notify(hwnd,"Check the project paths","Use one absolute path per line.");
                         return;
                     }
                     let tmp = settings().with_extension(format!("{}.tmp", std::process::id()));
                     if let Err(e) = std::fs::write(&tmp, serde_json::to_vec(&paths).unwrap())
                         .and_then(|_| std::fs::rename(tmp, settings()))
                     {
-                        MessageBoxW(
-                            hwnd,
-                            wide(&e.to_string()).as_ptr(),
-                            wide("Save failed").as_ptr(),
-                            MB_OK,
-                        );
+                        notify(hwnd,"Projects not saved",&e.to_string());
                         return;
                     }
                     refresh(hwnd);
@@ -997,7 +1071,6 @@ mod dashboard {
                         s.dirty = false;
                     }
                     Action::Board => { s.worktrees = false; s.inbox = false; s.recent=false; s.dirty = false; }
-                    Action::Worktrees => { s.worktrees = true; s.inbox = false; s.recent=false; s.dirty = false; }
                     Action::Filter(dirty) => s.dirty = dirty,
                     Action::Inbox => {
                         s.inbox = true;
@@ -1012,6 +1085,15 @@ mod dashboard {
     }
     unsafe extern "system" fn handle(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
         match msg {
+            panel::BADGE=>{panel::badge(w);InvalidateRect(hwnd,null(),0);}
+            panel::EVENT=>panel::event(hwnd),
+            panel::CLOSE=>{
+                if STATE.with(|s|s.borrow_mut().chat.take().is_some()){panel::hide();}
+                InvalidateRect(hwnd,null(),0);
+            }
+            WM_CLOSE if panel::live()>0=>{
+                if confirm(hwnd,"Close Fdera?","Connected agent terminals will close and running turns may be interrupted.","Close Fdera",true){DestroyWindow(hwnd);}
+            }
             WM_TIMER if w==77=>{if STATE.with(|s|{let s=s.borrow();s.recent&&!s.editing}){history(hwnd);}}
             WM_CREATE => {
                 SetTimer(hwnd,77,30000,None);
@@ -1050,7 +1132,7 @@ mod dashboard {
             }
             LOCAL_READY=>{
                 if let Some((data,requests))=LOCAL.lock().unwrap().take(){
-                    STATE.with(|cell|{let mut s=cell.borrow_mut();s.data=data;s.requests=requests;});
+                    STATE.with(|cell|{let mut s=cell.borrow_mut();s.data=data;s.requests=requests;push_worktrees(&s);});
                     InvalidateRect(hwnd,null(),0);
                 }
             }
@@ -1069,6 +1151,7 @@ mod dashboard {
                         s.board = board;
                         s.requests = requests;
                         s.busy = false;
+                        push_worktrees(&s);
                     });
                     InvalidateRect(hwnd, null(), 0);
                 }
@@ -1078,8 +1161,12 @@ mod dashboard {
                 STATE.with(|s|s.borrow_mut().report_busy=None);
                 InvalidateRect(hwnd,null(),0);
                 if let Some((title,body))=result {
-                    let body=body.chars().take(12000).collect::<String>();
-                    MessageBoxW(hwnd,wide(&body).as_ptr(),wide(&title).as_ptr(),MB_OK);
+                    let body=body.chars().take(60000).collect::<String>();
+                    if panel::report(hwnd,&title,&body).is_ok(){
+                        STATE.with(|s|s.borrow_mut().chat=Some("report".into()));
+                    }else{
+                        notify(hwnd,title.trim_start_matches("Fdera · "),&body.chars().take(12000).collect::<String>());
+                    }
                     refresh(hwnd);
                 }
             }
@@ -1090,12 +1177,14 @@ mod dashboard {
                 let width = (l & 65535) as i32;
                 let height = ((l >> 16) & 65535) as i32;
                 if width > 0 {
+                    panel::resize(hwnd);
                     MoveWindow(GetDlgItem(hwnd, 1), 254, 150, width - 286, height - 245, 1);
                 }
                 InvalidateRect(hwnd, null(), 0);
             }
             WM_ERASEBKGND => return 1,
             WM_PAINT => STATE.with(|cell| paint(hwnd, &mut cell.borrow_mut())),
+            WM_MOUSEWHEEL if STATE.with(|s|s.borrow().chat.is_some())=>return 0,
             WM_MOUSEWHEEL => perform(
                 hwnd,
                 Action::Scroll(if (w >> 16) as i16 > 0 { -3 } else { 3 }),
@@ -1120,7 +1209,7 @@ mod dashboard {
                     perform(hwnd, a)
                 }
             }
-            WM_DESTROY => PostQuitMessage(0),
+            WM_DESTROY => {panel::close();PostQuitMessage(0)},
             _ => return DefWindowProcW(hwnd, msg, w, l),
         }
         0
@@ -1146,7 +1235,7 @@ mod dashboard {
                 WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
-                1160,
+                1380,
                 810,
                 null_mut(),
                 null_mut(),
@@ -1156,6 +1245,7 @@ mod dashboard {
             assert!(!window.is_null());
             ShowWindow(window, SW_RESTORE);
             SetForegroundWindow(window);
+            perform(window,Action::Chat("queue".into()));
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);

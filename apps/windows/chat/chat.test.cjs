@@ -1,0 +1,305 @@
+const test = require('node:test'),
+  assert = require('node:assert/strict')
+const { parse, command, history } = require('./sessions.cjs')
+const { keys, pending, stamp, promptOnScreen } = require('./queue.js')
+const id = '00000000-0000-4000-8000-000000000001'
+test('only user and assistant text from both transcript formats', () => {
+  const a = parse(
+    [
+      'bad',
+      ...[
+        {
+          sessionId: id,
+          cwd: 'C:\\demo',
+          message: { role: 'user', content: 'hi' },
+        },
+        {
+          message: {
+            role: 'assistant',
+            content: [{ type: 'thinking', text: 'hidden' }],
+          },
+        },
+        {
+          type: 'response_item',
+          payload: {
+            role: 'assistant',
+            content: [{ type: 'output_text', text: 'hello' }],
+          },
+        },
+      ].map(JSON.stringify),
+    ],
+    id,
+  )
+  assert.deepEqual(
+    a.messages.map((m) => m.body),
+    ['hi', 'hello'],
+  )
+  assert.equal(a.cwd, 'C:\\demo')
+})
+test('provider selection and busy guard', () => {
+  const r = { provider: 'Claude', id }
+  assert.deepEqual(command(r), ['--resume', id])
+  assert.deepEqual(command({ ...r, provider: 'Codex' }), ['resume', id])
+  assert.deepEqual(command({ ...r, kind: 'background', shortId: 'abc' }), [
+    'attach',
+    'abc',
+  ])
+  assert.throws(() => command({ ...r, status: 'busy' }))
+  assert.throws(() => command({ ...r, id: '--help' }))
+  assert.throws(() => command({ ...r, provider: 'Antigravity' }))
+})
+test('review applies only to this revision and prompt priority wins', () => {
+  const a = { key: 'a', time: 1, status: 'idle' },
+    b = { key: 'b', time: 2, prompt: true }
+  const seen = new Map()
+  assert.deepEqual(pending([a, b], seen), [b, a])
+  seen.set('b', stamp(b))
+  assert.deepEqual(pending([a, b], seen), [a])
+  b.time++
+  assert.deepEqual(pending([a, b], seen), [b, a])
+})
+test('question routing and controls', () => {
+  assert.equal(
+    history({ status: 'waiting', body: 'Choose' }).messages[0].body,
+    'Choose',
+  )
+  assert.ok(promptOnScreen('Space to toggle · Enter to submit'))
+  assert.equal(keys.space + keys.down + keys.space + keys.enter, ' \x1b[B \r')
+  assert.equal(keys.esc, '\x1b')
+})
+test('Master queue puts requests first and includes recent providers without live status', () => {
+  const { queueRows } = require('./queue.js')
+  const rows = ['Claude', 'Codex', 'Antigravity'].map((provider, i) => ({
+    key: provider,
+    provider,
+    time: i,
+  }))
+  const request = {
+    key: 'question:1',
+    provider: 'Fdera',
+    status: 'waiting',
+    time: 0,
+  }
+  const reviewed = new Map()
+  assert.deepEqual(queueRows([...rows, request], reviewed), [
+    request,
+    ...rows.slice().reverse(),
+  ])
+  reviewed.set('Claude', stamp(rows[0]))
+  assert.equal(queueRows(rows, reviewed).length, 2)
+})
+test('Archive persists by provider, restores and protects questions', () => {
+  const { archiveSet } = require('./queue.js')
+  const db = new Map()
+  const storage = { getItem: (k) => db.get(k), setItem: (k, v) => db.set(k, v) }
+  const a = archiveSet(storage)
+  a.change('claude:' + id, true)
+  const b = archiveSet(storage)
+  assert(b.has('claude:' + id))
+  assert(!b.has('codex:' + id))
+  assert.throws(() => b.change('question:1', true))
+  b.change('claude:' + id, false)
+  assert(!archiveSet(storage).has('claude:' + id))
+})
+test('Antigravity requires a known storage type before launch', () => {
+  const row = { provider: 'Antigravity', id, preview: 'Example' }
+  assert.equal(history(row).messages[0].body, row.preview)
+  assert.throws(() => command(row))
+})
+
+test('Antigravity separates desktop import and exact CLI resume', () => {
+  const { matchesStore } = require('./sessions.cjs')
+  const r = { id, provider: 'Antigravity' }
+  assert(matchesStore('C:/users/test/.gemini/antigravity', false))
+  assert(!matchesStore('C:/users/test/.gemini/antigravity', true))
+  assert(matchesStore('C:/users/test/.gemini/antigravity-cli', true))
+  assert.deepEqual(command({ ...r, kind: 'desktop' }), [])
+  assert.deepEqual(command({ ...r, kind: 'cli' }), ['--conversation', id])
+  assert.throws(() => command({ ...r, kind: 'cli', id: '--continue' }))
+})
+test('ChatGPT opens only validated conversation links and never runs a CLI', () => {
+  const { chatURL } = require('./sessions.cjs')
+  const r = { provider: 'ChatGPT', id, time: 0, title: 'Demo' }
+  assert.equal(chatURL(r), 'https://chatgpt.com/c/' + id)
+  assert.throws(() => chatURL({ ...r, id: '../settings' }))
+  assert.throws(() => chatURL({ ...r, provider: 'Codex' }))
+  assert.throws(() => command(r))
+  assert.equal(history(r).messages.length, 0)
+})
+const {
+  available,
+  agWindows,
+  codexWindows,
+  validatePlan,
+} = require('./coordinator.cjs')
+test('Codex converts used to remaining and honors tightest window and expiry', () => {
+  const now = Date.now()
+  const record = {
+    at: now,
+    windows: codexWindows({
+      rateLimits: {
+        primary: {
+          windowDurationMins: 300,
+          usedPercent: 75,
+          resetsAt: now / 1000 + 30,
+        },
+        secondary: { windowDurationMins: 10080, usedPercent: 95 },
+      },
+    }),
+  }
+  assert.equal(record.windows[0].left, 25)
+  assert.equal(available(record, now), 5)
+  assert.equal(available(record, now + 31000), null)
+  assert.equal(
+    available({ at: now - 910000, windows: [{ left: 90 }] }, now),
+    null,
+  )
+  assert.equal(available(undefined), null)
+  assert.equal(available({ at: now, windows: [{ left: 0 }] }, now), 0)
+})
+test('Antigravity separates weekly, short and model limits', () => {
+  const windows = agWindows({
+    status: 'SUCCESS',
+    response:
+      'Gemini Models\tWeekly Limit Remaining\t22%\t2030-01-01T00:00:00Z\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t\nBroken\tLimit Remaining\t200%',
+  })
+  assert.equal(windows.length, 2)
+  assert.equal(available({ at: Date.now(), windows }), 22)
+  assert.equal(windows[1].reset, null)
+})
+test('Planner cannot invent, duplicate or execute worker targets', () => {
+  const pool = [{ key: 'codex:demo' }, { key: 'claude:demo' }]
+  const payload = {
+    summary: 'Example',
+    assignments: [{ slot: 1, task: 'Review results', command: 'unused' }],
+  }
+  assert.deepEqual(validatePlan(payload, pool).tasks, [
+    { key: 'claude:demo', task: 'Review results' },
+  ])
+  assert.throws(() =>
+    validatePlan(
+      { ...payload, assignments: [{ slot: 2, task: 'wrong' }] },
+      pool,
+    ),
+  )
+  assert.throws(() =>
+    validatePlan(
+      {
+        ...payload,
+        assignments: [...payload.assignments, ...payload.assignments],
+      },
+      pool,
+    ),
+  )
+})
+test('Claude Desktop usage meters are converted to remaining and expire', () => {
+  const { desktopReading } = require('./coordinator.cjs')
+  const cache = new Map()
+  const now = Date.now()
+  const weekly = {
+    usage: 'Usage: Weekly · all models: 18%, Resets Wed 2:00 AM',
+  }
+  const first = desktopReading([weekly], now, cache)
+  assert.equal(first.partial, true)
+  assert.equal(first.windows[0].left, 82)
+  const both = desktopReading(
+    [{ label: '5-hour limit', used: 11 }],
+    now + 1,
+    cache,
+  )
+  assert.equal(both.partial, false)
+  assert.equal(both.windows[1].left, 89)
+  assert.equal(desktopReading([], now + 1000000, cache), undefined)
+})
+test('Only identified CLI sessions can receive direct tasks', () => {
+  const { workerArgs, plannerArgs, resultText } = require('./coordinator.cjs')
+  for (const provider of ['Codex', 'Claude', 'Antigravity']) {
+    const args = workerArgs({ id, provider, kind: 'cli' })
+    assert(args.includes(id))
+    assert(!args.some((a) => a.includes('dangerously')))
+    assert(plannerArgs(provider).some((a) => a.includes('schema')))
+  }
+  assert.throws(() => workerArgs({ provider: 'ChatGPT', id }))
+  assert.throws(() =>
+    workerArgs({ provider: 'Antigravity', kind: 'desktop', id }),
+  )
+  assert.throws(() => workerArgs({ provider: 'Codex', id: '--last' }))
+  assert.throws(() => plannerArgs('ChatGPT'))
+  assert.equal(resultText('Claude', '{"result":"OK"}'), 'OK')
+  assert.equal(
+    resultText('Antigravity', '{"response":"OK","status":"SUCCESS"}'),
+    'OK',
+  )
+  assert.equal(
+    resultText(
+      'Codex',
+      '{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}',
+    ),
+    'OK',
+  )
+})
+test('Antigravity submits one framed turn and reads the final result', () => {
+  const { wire, resultText } = require('./coordinator.cjs')
+  const input = wire('Antigravity', 'one\ntwo')
+  assert.equal(input.trim().split('\n').length, 1)
+  assert.equal(JSON.parse(input).message.content, 'one\ntwo')
+  assert.equal(
+    resultText(
+      'Antigravity',
+      '{"event":"start"}\n{"event":"result","result":{"status":"SUCCESS","response":"OK"}}',
+    ),
+    'OK',
+  )
+})
+test('Reset countdown crosses hours, days and expiry',()=>{
+ const {timeUntilReset}=require('./queue.js')
+ assert.equal(timeUntilReset(0,0),'Reset due')
+ assert.equal(timeUntilReset(30000,0),'<1m')
+ assert.equal(timeUntilReset(3600000,0),'1h')
+ assert.equal(timeUntilReset(1511*60000,0),'1d 1h 11m')
+ assert.equal(timeUntilReset(null,0),'')
+})
+test('Claude maps local reset labels to the next short and weekly window',()=>{
+ const {claudeReset,desktopReading}=require('./coordinator.cjs')
+ const now=+new Date(2026,11,18,12,0)
+ assert.equal(claudeReset('Resets at 3:10 PM','5-hour limit',now),+new Date(2026,11,18,15,10))
+ assert.equal(claudeReset('Resets at 1:00 AM','5-hour limit',+new Date(2026,11,18,23)),+new Date(2026,11,19,1))
+ assert.equal(claudeReset('Resets at 8:00 AM','5-hour limit',now),null)
+ const reading=desktopReading([{usage:'Usage: Weekly · all models: 18%, Resets Wed 2:00 AM'}],now,new Map())
+ assert.equal(reading.windows[0].reset,+new Date(2026,11,23,2))
+})
+test('model choice becomes one argv entry per provider and rejects flags', () => {
+  const c = require('./coordinator.cjs')
+  assert.deepEqual(c.modelArgs('Claude', 'opus'), ['--model', 'opus'])
+  assert.deepEqual(c.modelArgs('Codex', 'gpt-6.3-astra'), ['-m', 'gpt-6.3-astra'])
+  assert.deepEqual(c.modelArgs('Antigravity', 'gemini-4-neon-high'), [
+    '--model',
+    'gemini-4-neon-high',
+  ])
+  assert.deepEqual(c.modelArgs('Claude', ''), [])
+  for (const bad of ['--dangerously-skip-permissions', '-c', 'a b', 'x;y', 7])
+    assert.throws(() => c.modelArgs('Claude', bad))
+})
+test('chosen model reaches planners and workers before the prompt', () => {
+  const c = require('./coordinator.cjs')
+  const row = { id, cwd: 'C:\\demo', kind: 'cli' }
+  assert.deepEqual(c.workerArgs({ ...row, provider: 'Codex' }, 'gpt-x').slice(0, 3), [
+    'exec',
+    '-m',
+    'gpt-x',
+  ])
+  assert.deepEqual(c.workerArgs({ ...row, provider: 'Claude' }, 'sonnet').slice(0, 2), [
+    '--model',
+    'sonnet',
+  ])
+  assert.equal(c.workerArgs({ ...row, provider: 'Claude' }).includes('--model'), false)
+  assert.deepEqual(c.plannerArgs('Codex', 'gpt-x').slice(0, 3), ['exec', '-m', 'gpt-x'])
+  assert.deepEqual(c.plannerArgs('Antigravity', 'g').slice(0, 2), ['--model', 'g'])
+})
+test('Antigravity model list ignores progress text and malformed lines', () => {
+  const c = require('./coordinator.cjs')
+  assert.deepEqual(
+    c.agModels('Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\r\nbad line\n-x\tFlag\n'),
+    [{ id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' }],
+  )
+})
