@@ -563,3 +563,39 @@ test('Codex injected context is not shown as conversation', () => {
   const r = (x) => JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: x }] } })
   assert.deepEqual(parse([r('# AGENTS.md instructions for C:/x\n<INSTRUCTIONS>'), r('<environment_context><cwd>x</cwd>'), r('Hi')], 'z').messages, [{ role: 'user', body: 'Hi' }])
 })
+test('Antigravity runs commands only with both opt-ins, never skipping permissions', () => {
+  const c = require('./coordinator.cjs')
+  const mode = (o) => { const a = c.agentArgs('Antigravity', '', o); return a[a.indexOf('--mode') + 1] }
+  assert.equal(mode({ edits: true, commands: true }), 'auto')
+  assert.equal(mode({ edits: true }), 'accept-edits')
+  assert(c.agentArgs('Antigravity', '', { edits: true, commands: true }).includes('--sandbox'))
+  assert(!c.agentArgs('Antigravity', '', { edits: true, commands: true }).includes('--dangerously-skip-permissions'))
+  assert.throws(() => c.agentArgs('Antigravity', '', { commands: true }))
+  assert.throws(() => c.agentArgs('Codex', '', { edits: true, commands: true }))
+  const rooms = require('./rooms.cjs')
+  const base = { name: 'R', project: __dirname, lead: 'Claude', agents: [{ provider: 'Antigravity' }], brief: 'Goal' }
+  assert.equal(rooms.create(base, (m) => m).commands, false)
+  assert.equal(rooms.create({ ...base, edits: true, commands: true }, (m) => m).commands, true)
+  assert.throws(() => rooms.create({ ...base, commands: true }, (m) => m), /needs file edits/)
+  assert.throws(() => rooms.create({ ...base, edits: true, commands: 'yes' }, (m) => m))
+})
+test('A stopped agent gets a reason from what its CLI printed', () => {
+  const { failureReason } = require('./coordinator.cjs')
+  const agy = [
+    { event: 'init', conversation_id: 'x' },
+    { event: 'step_update', step_update: { state: 'ERROR', step_type: 'tool', tool_info: { parameters: { CommandLine: 'git log -5' }, error: { message: 'permission check failed for command: user denied permission' } } } },
+    { event: 'result', result: { status: 'SUCCESS', response: '', denied_actions: [{ action: 'command', display_name: 'Bash' }] } },
+  ].map((e) => JSON.stringify(e)).join('\n')
+  const r = failureReason('Antigravity', agy)
+  assert.match(r, /approval to run a command \(git log -5\)/)
+  assert.match(r, /Let Antigravity run commands/)
+  assert.match(failureReason('Antigravity', JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', denied_actions: [{ display_name: 'Bash' }] } })), /approval to use Bash/)
+  assert.match(failureReason('Antigravity', JSON.stringify({ event: 'result', result: { status: 'ERROR', error: 'quota exhausted' } })), /Antigravity reported: quota exhausted/)
+  assert.match(failureReason('Codex', JSON.stringify({ type: 'turn.failed', error: { message: 'usage limit' } })), /Codex reported: usage limit/)
+  const claude = failureReason('Claude', JSON.stringify({ result: '', permission_denials: [{ tool_name: 'Bash' }, { tool_name: 'Bash' }] }))
+  assert.match(claude, /approval to use Bash\. /)
+  assert(!/Let Antigravity/.test(claude))
+  assert.equal(failureReason('Codex', '', { killed: true }), 'It ran past the 15-minute limit and was stopped.')
+  assert.match(failureReason('Codex', 'not json', { stderr: 'a\nboom' }), /exited with an error: boom/)
+  assert.equal(failureReason('Claude', ''), 'It finished without a reply.')
+})

@@ -1,6 +1,8 @@
 // Rooms: a coordinator plans a goal across agents with roles, Fdera starts
 // their sessions after you review the plan, and every plan, report and note
 // stays in one thread. Service side: rooms.cjs and the "room" op.
+const commandsHint =
+  'Off: a background run stops when Antigravity needs approval for a command. On: it runs commands without asking, inside its terminal sandbox (agy auto mode). Needs file edits on.'
 let roomList = [],
   projectList = [],
   currentRoom = null,
@@ -105,6 +107,7 @@ async function newRoomDialog(draft) {
     agents: roomAgentNames.map((n) => ({ provider: n, model: modelFor(n), role: '' })),
     brief: $('brief')?.value || '',
     edits: false,
+    commands: false,
     allowUnknown: false,
   }
   const form = make('div', '', 'cleanup roomform')
@@ -158,7 +161,9 @@ async function newRoomDialog(draft) {
   form.append(leadModel)
   // Agents: any mix of providers, each with a role, model and effort.
   const agentBox = make('div', '', 'roomagents')
+  const boxes = {}
   const drawAgents = () => {
+    if (boxes.commands) syncOptions()
     agentBox.replaceChildren()
     state.agents.forEach((a, i) => {
       const row = make('div', '', 'roomagent')
@@ -244,7 +249,11 @@ async function newRoomDialog(draft) {
     const box = make('input')
     box.type = 'checkbox'
     box.checked = state[key]
-    box.onchange = () => (state[key] = box.checked)
+    box.onchange = () => {
+      state[key] = box.checked
+      syncOptions()
+    }
+    boxes[key] = { box, row }
     const info = make('div')
     info.append(make('strong', text), make('small', hint))
     row.append(box, info)
@@ -253,8 +262,18 @@ async function newRoomDialog(draft) {
   const options = make('div', '', 'steps')
   options.append(
     option('edits', 'Let agents edit files', 'Off: agents investigate and report only. On: they may change files for their assignment; commands needing approval are still refused.'),
+    option('commands', 'Let Antigravity run commands', commandsHint),
     option('allowUnknown', 'Use agents with unknown usage', 'Otherwise agents without a fresh usage reading are held.'),
   )
+  // Commands are a second opt-in on top of edits, for Antigravity agents only.
+  function syncOptions() {
+    const usable = state.edits && state.agents.some((a) => a.provider === 'Antigravity')
+    if (!usable) state.commands = false
+    boxes.commands.box.checked = state.commands
+    boxes.commands.box.disabled = !usable
+    boxes.commands.row.classList.toggle('off', !usable)
+  }
+  syncOptions()
   field('Options', options)
   form.append(
     make('small', 'The coordinator gets each agent’s role, model, effort and remaining capacity, and plans who does what. You review the plan before anything starts.', 'hint'),
@@ -262,6 +281,7 @@ async function newRoomDialog(draft) {
   const hook = () => {
     drawLead()
     drawAgents()
+    syncOptions()
   }
   modelHooks.add(hook)
   name.autofocus = !!state.project
@@ -286,6 +306,7 @@ async function newRoomDialog(draft) {
         agents: state.agents.map(({ provider, model, role }) => ({ provider, model, role })),
         brief: state.brief,
         edits: state.edits,
+        commands: state.commands,
         allowUnknown: state.allowUnknown,
       },
     })
@@ -343,6 +364,22 @@ async function reviewStart() {
   if (room.tools?.Antigravity && room.agents.some((a) => a.provider === 'Antigravity'))
     where.append(make('small', 'Antigravity project: ' + room.tools.Antigravity.name))
   body.append(where)
+  // Confirmed here, with the assignments: Antigravity may run commands.
+  let commands
+  if (room.edits && proposed.some((t) => room.agents[t.slot]?.provider === 'Antigravity')) {
+    commands = room.commands === true
+    const row = make('label', '', 'step')
+    const box = make('input')
+    box.type = 'checkbox'
+    box.checked = commands
+    box.onchange = () => (commands = box.checked)
+    const info = make('div')
+    info.append(make('strong', 'Let Antigravity run commands'), make('small', commandsHint))
+    row.append(box, info)
+    const wrap = make('div', '', 'steps reviewopt')
+    wrap.append(row)
+    body.append(wrap)
+  }
   const count = make('span')
   const recount = () => {
     const n = picks.filter((p) => p.run).length
@@ -397,7 +434,7 @@ async function reviewStart() {
   roomPending = 'start'
   renderRoom()
   try {
-    await chat.room({ action: 'start', id: room.id, approved: picks })
+    await chat.room({ action: 'start', id: room.id, approved: picks, commands })
   } catch (e) {
     dialogs.notify('Agents not started', e.message)
   } finally {
@@ -641,7 +678,7 @@ function renderRoom() {
   const running = room.tasks.some((t) => busyState(t.state))
   const proposed = room.tasks.filter((t) => t.state === 'Proposed').length
   $('roomScope').textContent =
-    'Room · ' + roomBase(room.project) + ' · ' + room.project + (room.edits ? ' · agents may edit files' : ' · read-only')
+    'Room · ' + roomBase(room.project) + ' · ' + room.project + (room.edits ? ' · agents may edit files' + (room.commands ? ' · Antigravity may run commands' : '') : ' · read-only')
   $('roomName').textContent = room.name
   $('roomState').textContent =
     roomPending === 'plan' ? 'Planning…' : roomPending === 'start' ? 'Starting…' : room.state
@@ -674,6 +711,7 @@ function renderRoom() {
       make('small', task ? task.state : 'No assignment this round', 'state'),
     )
     if (task?.title) card.append(make('p', task.title))
+    if (task?.error) card.append(make('small', task.error, 'reason'))
     card.title = 'Show only ' + agentName(room, slot) + ' in the conversation'
     card.onclick = () => {
       feedFilter = feedFilter === slot ? 'all' : slot

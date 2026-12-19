@@ -713,7 +713,7 @@ async function roomPlan(room) {
 }
 // The page shows the plan for review; this receives what the user approved:
 // which assignments to run and their (possibly edited) text.
-async function roomStart(room, approved) {
+async function roomStart(room, approved, commands) {
   if (roomBusy.has(room.id) || roomRunning(room))
     throw Error('Agents in this room are still working.')
   const proposed = room.tasks.filter((t) => t.state === 'Proposed')
@@ -727,6 +727,12 @@ async function roomStart(room, approved) {
   }
   const chosen = proposed.filter((t) => approved.find((a) => a.slot === t.slot).run)
   if (!chosen.length) throw Error('Choose at least one assignment to start.')
+  // The review dialog is where the commands opt-in is confirmed.
+  if (commands !== undefined) {
+    if (typeof commands !== 'boolean') throw Error('Invalid room options.')
+    if (commands && !room.edits) throw Error('Letting Antigravity run commands needs file edits on.')
+    room.commands = commands
+  }
   roomBusy.add(room.id)
   try {
     await Promise.all([quotas(), refresh()])
@@ -825,6 +831,7 @@ async function roomTask(room, task, claudeReady) {
   if (known?.status && known.status !== 'idle') return hold('Its session is busy')
   if (key) running.add(key)
   task.state = agent.session ? 'Continuing session' : 'Starting session'
+  delete task.error
   task.session = key
   storeRooms()
   try {
@@ -836,6 +843,7 @@ async function roomTask(room, task, claudeReady) {
       {
         model: agent.model,
         edits: room.edits,
+        commands: agent.provider === 'Antigravity' && room.edits && room.commands === true,
         resume: !!agent.session,
         session: agent.session,
         project: agent.provider === 'Antigravity' ? rooms.agyProject(room.project)?.id : undefined,
@@ -856,9 +864,10 @@ async function roomTask(room, task, claudeReady) {
     task.state = 'Reported'
     roomLog(room, label, 'report', result.report)
     Object.assign(room.thread.at(-1), { title: task.title, slot: task.slot })
-  } catch {
+  } catch (e) {
     task.state = 'Failed · open its session before retrying'
-    roomLog(room, 'Fdera', 'error', label + ' did not return a result. Open its session to see what happened before retrying.')
+    task.error = String(e?.message || 'It finished without a reply.').slice(0, 600)
+    roomLog(room, 'Fdera', 'error', label + ' stopped. ' + task.error)
   } finally {
     if (key) running.delete(key)
     storeRooms()
@@ -883,7 +892,7 @@ async function room(value) {
   }
   const target = findRoom(id)
   if (action === 'plan') return roomPlan(target)
-  if (action === 'start') return roomStart(target, value.approved)
+  if (action === 'start') return roomStart(target, value.approved, value.commands)
   if (action === 'note') {
     rooms.note(target, value.text)
     storeRooms()

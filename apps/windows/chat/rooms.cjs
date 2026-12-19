@@ -148,6 +148,7 @@ function create(input, checkModel, now = Date.now(), roles = null) {
     agents,
     brief,
     edits = false,
+    commands = false,
     allowUnknown = false,
   } = input || {}
   if (!text(name, 80)) throw Error('Name the room (up to 80 characters).')
@@ -161,8 +162,9 @@ function create(input, checkModel, now = Date.now(), roles = null) {
   if (!Array.isArray(agents) || !agents.length || agents.length > 8)
     throw Error('Choose 1–8 agents.')
   if (!text(brief, 16000)) throw Error('Describe the goal for the room.')
-  if (typeof edits !== 'boolean' || typeof allowUnknown !== 'boolean')
+  if (typeof edits !== 'boolean' || typeof allowUnknown !== 'boolean' || typeof commands !== 'boolean')
     throw Error('Invalid room options.')
+  if (commands && !edits) throw Error('Letting Antigravity run commands needs file edits on.')
   return {
     id: 'room-' + now.toString(36) + Math.random().toString(36).slice(2, 6),
     name: name.trim(),
@@ -177,6 +179,7 @@ function create(input, checkModel, now = Date.now(), roles = null) {
     }),
     brief: brief.trim(),
     edits,
+    commands,
     allowUnknown,
     created: now,
     updated: now,

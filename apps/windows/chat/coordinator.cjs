@@ -699,7 +699,11 @@ async function planRoom(exe, lead, model, input, updates = []) {
 const sessionPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 // Headless room agents. Read-only by default; "edits" is an explicit opt-in
 // that lets the agent change files but never auto-approves commands.
-function agentArgs(provider, model, { edits = false, session, resume = false, project } = {}) {
+// "commands" (Antigravity only) is a second opt-in on top of edits: agy's auto
+// mode runs commands without asking, inside its terminal sandbox.
+function agentArgs(provider, model, { edits = false, commands = false, session, resume = false, project } = {}) {
+  if (commands && (!edits || provider !== 'Antigravity'))
+    throw Error('Commands need file edits on, and only Antigravity uses this setting.')
   if (project !== undefined && project !== null && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(project))
     throw Error('Invalid project')
   const chosen = modelArgs(provider, model)
@@ -740,7 +744,7 @@ function agentArgs(provider, model, { edits = false, session, resume = false, pr
       // left out. Read-only rooms use plan mode. Room prompts start with
       // fixed text, so they never begin with a slash command.
       '--mode',
-      edits ? 'accept-edits' : 'plan',
+      commands ? 'auto' : edits ? 'accept-edits' : 'plan',
       '--output-format',
       'stream-json',
     ]
@@ -792,10 +796,75 @@ async function startAgent(exe, provider, cwd, prompt, options = {}, onSession) {
   })
   pending.child.stdin.on('error', () => {})
   pending.child.stdin.end(wire(provider, prompt))
-  const { stdout } = await pending
-  const answer = resultText(provider, stdout)
-  if (typeof answer !== 'string' || !answer.trim()) throw Error('No result')
+  let stdout
+  try {
+    ;({ stdout } = await pending)
+  } catch (e) {
+    throw Error(failureReason(provider, e.stdout || '', e))
+  }
+  let answer
+  try {
+    answer = resultText(provider, stdout)
+  } catch {
+    answer = null
+  }
+  if (typeof answer !== 'string' || !answer.trim()) throw Error(failureReason(provider, stdout))
   return { session: found, report: answer.slice(0, 8000) }
+}
+// Why a headless agent stopped without a reply, in words for the room. Reads
+// only what the CLI printed; never the prompt or file contents.
+function failureReason(provider, stdout, error) {
+  const lines = String(stdout || '')
+    .split('\n')
+    .map((l) => {
+      try {
+        return JSON.parse(l)
+      } catch {
+        return null
+      }
+    })
+    .filter(Boolean)
+  const short = (s, n = 200) => {
+    const t = String(s || '').replace(/\s+/g, ' ').trim()
+    return t.length > n ? t.slice(0, n - 1) + '…' : t
+  }
+  const approval =
+    'Background runs can’t ask for your approval. Open its session to approve it there' +
+    (provider === 'Antigravity' ? ', or turn on “Let Antigravity run commands” for this room.' : '.')
+  if (provider === 'Antigravity') {
+    const result = lines.findLast((e) => e.event === 'result')?.result
+    const denied = lines
+      .map((e) => e.step_update)
+      .filter((s) => s?.state === 'ERROR' && /permission/i.test(s.tool_info?.error?.message || ''))
+      .map((s) => s.tool_info?.parameters?.CommandLine)
+      .filter(Boolean)
+    if (denied.length || result?.denied_actions?.length) {
+      const what = denied.length
+        ? 'run a command (' + short(denied[0], 120) + ')'
+        : 'use ' + (result.denied_actions.map((d) => d.display_name || d.action).join(', ') || 'a tool')
+      return 'It stopped because it needed your approval to ' + what + '. ' + approval
+    }
+    if (result?.error) return 'Antigravity reported: ' + short(result.error)
+    if (result?.status && result.status !== 'SUCCESS') return 'Antigravity ended with status ' + short(result.status, 40) + '.'
+  }
+  if (provider === 'Codex') {
+    const failed = lines.findLast((e) => e.type === 'turn.failed' || e.type === 'error')
+    const message = failed?.error?.message || failed?.message
+    if (message) return 'Codex reported: ' + short(message)
+  }
+  if (provider === 'Claude') {
+    const value = lines.at(-1)
+    if (value?.permission_denials?.length && !String(value.result || '').trim())
+      return 'It stopped because it needed your approval to use ' +
+        [...new Set(value.permission_denials.map((d) => d.tool_name))].join(', ') + '. ' + approval
+    if (value?.is_error) return 'Claude reported: ' + short(value.result || value.subtype || 'an error')
+  }
+  if (error?.killed || error?.signal) return 'It ran past the 15-minute limit and was stopped.'
+  if (error) {
+    const last = String(error.stderr || '').trim().split('\n').at(-1)
+    return 'It exited with an error' + (last ? ': ' + short(last) : '.')
+  }
+  return 'It finished without a reply.'
 }
 module.exports = {
   planRoom,
@@ -805,6 +874,7 @@ module.exports = {
   agentArgs,
   sessionFrom,
   startAgent,
+  failureReason,
   wire,
   checkModel,
   modelArgs,
