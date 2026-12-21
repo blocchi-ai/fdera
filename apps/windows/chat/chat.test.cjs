@@ -660,3 +660,31 @@ test('Rooms: per-agent folders, timeout and allowed commands are validated opt-i
     fsx.rmSync(tmp, { recursive: true, force: true })
   }
 })
+test('Planner failures show the provider message, and unreadable plans are told apart', async () => {
+  const c = require('./coordinator.cjs')
+  const msg = 'Failed to authenticate: OAuth session expired and could not be refreshed'
+  const oauth = JSON.stringify({ is_error: true, terminal_reason: 'api_error', result: msg })
+  // CLI exits non-zero with JSON on stdout
+  const failed = Promise.reject(Object.assign(Error('Command failed'), { stdout: oauth, stderr: '', code: 1 }))
+  const e1 = await c.planOutput('Claude', failed, 3).catch((e) => e)
+  assert.match(c.planProblem('Claude', e1), /^Claude could not return a plan: Claude reported: Failed to authenticate: OAuth session expired/)
+  // exit 0 but is_error
+  const e2 = await c.planOutput('Claude', Promise.resolve({ stdout: oauth }), 3).catch((e) => e)
+  assert(c.planProblem('Claude', e2).includes(msg))
+  // Codex: error line on stdout; Antigravity/others: stderr's last line
+  const codex = JSON.stringify({ type: 'error', message: 'usage limit reached\u0007\n' + 'x'.repeat(500) })
+  const e3 = await c.planOutput('Codex', Promise.reject(Object.assign(Error('x'), { stdout: codex })), 3).catch((e) => e)
+  const p3 = c.planProblem('Codex', e3)
+  assert(p3.includes('usage limit reached') && !/[\u0000-\u001f]/.test(p3) && p3.length < 420)
+  const e4 = await c.planOutput('Antigravity', Promise.reject(Object.assign(Error('x'), { stdout: '', stderr: 'boot\nnot signed in', code: 2 })), 3).catch((e) => e)
+  assert(c.planProblem('Antigravity', e4).includes('exited with an error: not signed in'))
+  // timeout names the real limit
+  const e5 = await c.planOutput('Claude', Promise.reject(Object.assign(Error('x'), { killed: true, signal: 'SIGTERM' })), 3).catch((e) => e)
+  assert(c.planProblem('Claude', e5).includes('3-minute limit'))
+  // CLI worked but the plan is not JSON: a different message
+  const e6 = await c.planOutput('Claude', Promise.resolve({ stdout: JSON.stringify({ result: 'not json' }) }), 3).catch((e) => e)
+  const p6 = c.planProblem('Claude', e6)
+  assert(/returned a plan Fdera could not use/.test(p6) && !/could not return a plan:/.test(p6))
+  // agent failures use the room's own timeout in minutes
+  assert(c.failureReason('Claude', '', { killed: true }, 45).includes('45-minute'))
+})

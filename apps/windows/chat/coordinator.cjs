@@ -525,22 +525,44 @@ async function plan(
           prompt,
       ),
     )
-    const { stdout } = await pending
-    const output = resultText(lead, stdout)
-    return validatePlan(
-      typeof output === 'string' ? JSON.parse(output) : output,
-      pool,
-    )
-  } catch {
-    throw Error(
-      lead +
-        ' could not return a valid plan. Check CLI login and limits. No assignments sent.',
-    )
+    return validatePlan(await planOutput(lead, pending, 2), pool)
+  } catch (e) {
+    throw Error(planProblem(lead, e) + ' No assignments sent.')
   } finally {
     try {
       require('node:fs').rmdirSync(workdir)
     } catch {}
   }
+}
+// Runs a planner and returns its parsed plan. A CLI failure carries the
+// provider's own message (CliFailure); unreadable output is a different error.
+class CliFailure extends Error {}
+async function planOutput(lead, pending, minutes) {
+  let stdout
+  try {
+    ;({ stdout } = await pending)
+  } catch (e) {
+    throw new CliFailure(failureReason(lead, e.stdout || '', e, minutes))
+  }
+  let output
+  try {
+    output = resultText(lead, stdout)
+  } catch {
+    // Exit code 0 but the provider reported an error (is_error, turn.failed…).
+    throw new CliFailure(failureReason(lead, stdout, undefined, minutes))
+  }
+  if (typeof output === 'string') {
+    try {
+      output = JSON.parse(output)
+    } catch {
+      throw Error('invalid plan JSON')
+    }
+  }
+  return output
+}
+function planProblem(lead, e) {
+  if (e instanceof CliFailure) return lead + ' could not return a plan: ' + e.message.replace(/^It (stopped|exited)/, 'it $1')
+  return lead + ' returned a plan Fdera could not use (' + String(e?.message || 'invalid').replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 200) + ').'
 }
 function workerArgs(row, model) {
   const chosen = modelArgs(row.provider, model)
@@ -685,11 +707,9 @@ async function planRoom(exe, lead, model, input, updates = []) {
           JSON.stringify({ ...input, agent_reports: updates }),
       ),
     )
-    const { stdout } = await pending
-    const output = resultText(lead, stdout)
-    return validateRoomPlan(typeof output === 'string' ? JSON.parse(output) : output, input.agents.length)
-  } catch {
-    throw Error(lead + ' could not return a valid plan. Check CLI login and limits. Nothing was started.')
+    return validateRoomPlan(await planOutput(lead, pending, 3), input.agents.length)
+  } catch (e) {
+    throw Error(planProblem(lead, e) + ' Nothing was started.')
   } finally {
     try {
       fs.rmdirSync(workdir)
@@ -806,7 +826,7 @@ async function startAgent(exe, provider, cwd, prompt, options = {}, onSession) {
   try {
     ;({ stdout } = await pending)
   } catch (e) {
-    throw Error(failureReason(provider, e.stdout || '', e))
+    throw Error(failureReason(provider, e.stdout || '', e, options.timeoutMinutes || 15))
   }
   let answer
   try {
@@ -819,7 +839,7 @@ async function startAgent(exe, provider, cwd, prompt, options = {}, onSession) {
 }
 // Why a headless agent stopped without a reply, in words for the room. Reads
 // only what the CLI printed; never the prompt or file contents.
-function failureReason(provider, stdout, error) {
+function failureReason(provider, stdout, error, minutes = 15) {
   const lines = String(stdout || '')
     .split('\n')
     .map((l) => {
@@ -830,8 +850,8 @@ function failureReason(provider, stdout, error) {
       }
     })
     .filter(Boolean)
-  const short = (s, n = 200) => {
-    const t = String(s || '').replace(/\s+/g, ' ').trim()
+  const short = (s, n = 300) => {
+    const t = String(s || '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim()
     return t.length > n ? t.slice(0, n - 1) + '…' : t
   }
   const approval =
@@ -865,7 +885,7 @@ function failureReason(provider, stdout, error) {
         [...new Set(value.permission_denials.map((d) => d.tool_name))].join(', ') + '. ' + approval
     if (value?.is_error) return 'Claude reported: ' + short(value.result || value.subtype || 'an error')
   }
-  if (error?.killed || error?.signal) return 'It ran past the 15-minute limit and was stopped.'
+  if (error?.killed || error?.signal) return 'It ran past the ' + minutes + '-minute limit and was stopped.'
   if (error) {
     const last = String(error.stderr || '').trim().split('\n').at(-1)
     return 'It exited with an error' + (last ? ': ' + short(last) : '.')
@@ -881,6 +901,8 @@ module.exports = {
   sessionFrom,
   startAgent,
   failureReason,
+  planOutput,
+  planProblem,
   wire,
   checkModel,
   modelArgs,
