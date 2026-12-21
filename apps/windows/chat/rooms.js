@@ -109,6 +109,8 @@ async function newRoomDialog(draft) {
     edits: false,
     commands: false,
     allowUnknown: false,
+    timeoutMinutes: '',
+    allowedTools: '',
   }
   const form = make('div', '', 'cleanup roomform')
   const field = (label, el, hint) => {
@@ -210,6 +212,12 @@ async function newRoomDialog(draft) {
           drawAgents()
         }),
       )
+      const folder = make('input')
+      folder.placeholder = 'Working folder (optional): project folder or a git worktree of it'
+      folder.value = a.folder || ''
+      folder.title = 'Absolute path. Fdera does not create or delete worktrees.'
+      folder.oninput = () => (a.folder = folder.value.trim())
+      row.append(folder)
       const desc = roomRoles.roles.find((r) => r.id === a.role)?.description
       if (desc) row.append(make('small', desc, 'roledesc'))
       agentBox.append(row)
@@ -275,6 +283,20 @@ async function newRoomDialog(draft) {
   }
   syncOptions()
   field('Options', options)
+  const timeout = make('input')
+  timeout.type = 'number'
+  timeout.min = 5
+  timeout.max = 180
+  timeout.placeholder = '15'
+  timeout.value = state.timeoutMinutes
+  timeout.oninput = () => (state.timeoutMinutes = timeout.value)
+  field('Agent timeout (minutes, 5–180, default 15)', timeout)
+  const tools = make('textarea')
+  tools.rows = 3
+  tools.placeholder = 'Bash(npx vitest run:*)\nBash(git commit:*)'
+  tools.value = state.allowedTools
+  tools.oninput = () => (state.allowedTools = tools.value)
+  field('Allowed Claude commands (one rule per line; needs file edits on)', tools, make('small', 'Claude rules such as Bash(git commit:*), or Read, Grep, Glob, Edit, Write. Anything not listed is still refused. Bash(*) is rejected. You confirm the list before agents start.', 'hint'))
   form.append(
     make('small', 'The coordinator gets each agent’s role, model, effort and remaining capacity, and plans who does what. You review the plan before anything starts.', 'hint'),
   )
@@ -303,11 +325,13 @@ async function newRoomDialog(draft) {
         project: state.project,
         lead: state.lead,
         leadModel: state.leadModel,
-        agents: state.agents.map(({ provider, model, role }) => ({ provider, model, role })),
+        agents: state.agents.map(({ provider, model, role, folder }) => ({ provider, model, role, ...(folder ? { folder } : {}) })),
         brief: state.brief,
         edits: state.edits,
         commands: state.commands,
         allowUnknown: state.allowUnknown,
+        ...(String(state.timeoutMinutes).trim() ? { timeoutMinutes: Number(state.timeoutMinutes) } : {}),
+        ...(state.allowedTools.trim() ? { allowedTools: state.allowedTools.split(/\r?\n/).map((x) => x.trim()).filter(Boolean) } : {}),
       },
     })
     showRoom(id)
@@ -363,7 +387,14 @@ async function reviewStart() {
   )
   if (room.tools?.Antigravity && room.agents.some((a) => a.provider === 'Antigravity'))
     where.append(make('small', 'Antigravity project: ' + room.tools.Antigravity.name))
+  where.append(make('small', 'Agent timeout: ' + (room.timeoutMinutes || 15) + ' minutes'))
   body.append(where)
+  if (room.allowedTools?.length && room.edits) {
+    const rules = make('div', '', 'reviewrules')
+    rules.append(make('strong', 'Claude may run without asking:'), make('small', room.allowedTools.join('\n')))
+    rules.lastChild.style.whiteSpace = 'pre-wrap'
+    body.append(rules)
+  }
   // Confirmed here, with the assignments: Antigravity may run commands.
   let commands
   if (room.edits && proposed.some((t) => room.agents[t.slot]?.provider === 'Antigravity')) {
@@ -399,7 +430,7 @@ async function reviewStart() {
       recount()
     }
     const info = make('div')
-    info.append(make('strong', t.title || 'Assignment'), make('small', agentName(room, t.slot) + ' · ' + choiceLabel(a.provider, a.model) + (a.session ? ' · continues its session' : ' · new session')))
+    info.append(make('strong', t.title || 'Assignment'), make('small', agentName(room, t.slot) + ' · ' + choiceLabel(a.provider, a.model) + (a.session ? ' · continues its session' : ' · new session') + (a.folder ? ' · folder ' + a.folder : '')))
     head.append(box, info)
     card.append(head)
     const usage = capacity(a.provider)

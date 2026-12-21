@@ -599,3 +599,64 @@ test('A stopped agent gets a reason from what its CLI printed', () => {
   assert.match(failureReason('Codex', 'not json', { stderr: 'a\nboom' }), /exited with an error: boom/)
   assert.equal(failureReason('Claude', ''), 'It finished without a reply.')
 })
+test('Rooms: per-agent folders, timeout and allowed commands are validated opt-ins', () => {
+  const cp = require('node:child_process')
+  const os = require('node:os')
+  const fsx = require('node:fs')
+  const pathx = require('node:path')
+  const rooms = require('./rooms.cjs')
+  const c = require('./coordinator.cjs')
+  const tmp = fsx.mkdtempSync(pathx.join(os.tmpdir(), 'fdera-room-'))
+  const git = (cwd, ...a) => cp.execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd, stdio: 'ignore' })
+  const repo = pathx.join(tmp, 'repo'), wt = pathx.join(tmp, 'wt'), wt2 = pathx.join(tmp, 'wt2'), other = pathx.join(tmp, 'other')
+  fsx.mkdirSync(repo)
+  fsx.mkdirSync(other)
+  git(repo, 'init', '-q')
+  git(repo, 'commit', '--allow-empty', '-q', '-m', 'x')
+  git(repo, 'worktree', 'add', '-q', '-b', 'a', wt)
+  git(repo, 'worktree', 'add', '-q', '-b', 'b', wt2)
+  git(other, 'init', '-q')
+  const mk = (extra = {}, agents) => rooms.create({ name: 'R', project: repo, lead: 'Claude', agents: agents || [{ provider: 'Claude' }], brief: 'Goal', ...extra }, (m) => m)
+  try {
+    // absent fields keep old shape
+    const plain = mk()
+    assert.equal(plain.timeoutMinutes, undefined)
+    assert.equal(plain.allowedTools, undefined)
+    assert.equal(plain.agents[0].folder, undefined)
+    // folders
+    const ok = mk({ edits: true }, [{ provider: 'Claude', folder: wt }, { provider: 'Claude', folder: wt2 }, { provider: 'Codex', folder: repo }])
+    assert.equal(ok.agents[0].folder, pathx.resolve(wt))
+    assert(rooms.agentLabel(ok.agents[0], 0, ok.agents).includes(wt))
+    assert.throws(() => mk({}, [{ provider: 'Claude', folder: other }]), /worktree of the same repository/)
+    assert.throws(() => mk({}, [{ provider: 'Claude', folder: pathx.join(tmp, 'missing') }]), /existing absolute folder/)
+    assert.throws(() => mk({}, [{ provider: 'Claude', folder: 'relative' }]))
+    assert.throws(() => mk({ edits: true }, [{ provider: 'Claude', folder: wt }, { provider: 'Codex', folder: wt.toUpperCase() === wt ? wt : wt }]), /share a folder/)
+    assert.throws(() => mk({ edits: true }, [{ provider: 'Claude', folder: repo }, { provider: 'Codex' , folder: repo }]), /share a folder/)
+    mk({ edits: false }, [{ provider: 'Claude', folder: wt }, { provider: 'Codex', folder: wt }])
+    // timeout
+    assert.equal(mk({ timeoutMinutes: 45 }).timeoutMinutes, 45)
+    for (const bad of [4, 181, 5.5, '30', NaN]) assert.throws(() => mk({ timeoutMinutes: bad }), /timeout/)
+    // allowed tools
+    const tools = ['Bash(npx vitest run:*)', 'Bash(git commit:*)', 'Read']
+    assert.deepEqual(mk({ edits: true, allowedTools: tools }).allowedTools, tools)
+    assert.throws(() => mk({ allowedTools: tools }), /need file edits/)
+    for (const bad of ['Bash(*)', 'Bash(:*)', 'Bash( * )', 'Bash(**)', 'Bash', 'Bash()', 'Bash(a\nb)', 'Bash(a(b))', 'Bash(x) ', 'WebFetch', 'Task', 'Bash(' + 'a'.repeat(201) + ')', 7])
+      assert.throws(() => mk({ edits: true, allowedTools: [bad] }), undefined, JSON.stringify(bad))
+    assert.throws(() => mk({ edits: true, allowedTools: Array(41).fill('Read') }), /40/)
+    // Claude args: allowedTools passed, acceptEdits kept, never bypassed
+    const s = '00000000-0000-4000-8000-0000000000aa'
+    const args = c.agentArgs('Claude', '', { edits: true, session: s, allowedTools: tools })
+    assert.deepEqual(args.slice(args.indexOf('--allowedTools'), args.indexOf('--allowedTools') + 4), ['--allowedTools', ...tools])
+    assert.equal(args[args.indexOf('--permission-mode') + 1], 'acceptEdits')
+    assert(!args.join(' ').includes('bypass') && !args.includes('--dangerously-skip-permissions'))
+    assert(!c.agentArgs('Claude', '', { edits: true, session: s }).includes('--allowedTools'))
+    assert.throws(() => c.agentArgs('Claude', '', { session: s, allowedTools: tools }))
+    assert.throws(() => c.agentArgs('Codex', '', { edits: true, allowedTools: tools }))
+    // prompt tells agents unlisted commands are refused
+    const room = mk({ edits: true, allowedTools: tools })
+    const text = rooms.prompt(room, { slot: 0, title: 'T', task: 'do' })
+    assert(text.includes('Bash(git commit:*)') && /not on this list is refused/.test(text))
+  } finally {
+    fsx.rmSync(tmp, { recursive: true, force: true })
+  }
+})

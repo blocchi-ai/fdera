@@ -57,3 +57,25 @@ Release status observes branch checks and GitHub deployment records. Preflight c
 Resources and conflicts summarizes cooperative locks, waiting sessions, matching runners, Windows TCP listeners and Docker port mappings. Unknown owners and different network interfaces require manual review. Cleanup remains preview-only. A clean, merged checkout can still contain valuable ignored files or have an external owner. Fdera never removes a checkout or volume from this preview.
 
 Run `cargo test --locked --workspace --exclude fdera-desktop`, build fdera-cli and run `node --test scripts/*.test.*`. The integration fixtures create temporary repositories and SQLite databases. The opt-in local_metadata test reads provider indexes and prints aggregate counts. No test dispatches a real workflow.
+
+## Room options for parallel editing agents
+
+Rooms have three opt-in settings. All are absent by default and shown in the review step before agents start.
+
+- **Agent working folder.** Each agent may have a `folder` (absolute path). It must exist and be the project folder itself or a git worktree of the same repository (same `git rev-parse --git-common-dir`). With file edits on, two agents cannot share a folder. Fdera never creates or deletes worktrees; create one per agent yourself (`git worktree add`).
+- **Agent timeout.** `timeoutMinutes`, a whole number from 5 to 180 (default 15), replaces the fixed 15-minute limit per agent run.
+- **Allowed commands (Claude only).** `allowedTools` lists up to 40 Claude permission rules, each `Bash(command)` (for example `Bash(git commit:*)`) or one of Read, Grep, Glob, Edit, Write. It needs file edits on. Rules are passed as `--allowedTools` next to `--permission-mode acceptEdits`. `Bash(*)`, `Bash(:*)`, wildcard-only rules and newlines are rejected. Commands not on the list are refused in background runs, and the agent prompt says so. Provider prompts are never bypassed.
+
+Example `create` input:
+
+```json
+{
+  "name": "Fix issues", "project": "C:\\repo", "lead": "Claude", "brief": "Fix issues 1 and 2",
+  "edits": true, "timeoutMinutes": 45,
+  "allowedTools": ["Bash(npx vitest run:*)", "Bash(git add:*)", "Bash(git commit:*)"],
+  "agents": [
+    { "provider": "Claude", "folder": "C:\\repo\\.worktrees\\fx-1" },
+    { "provider": "Claude", "folder": "C:\\repo\\.worktrees\\fx-2" }
+  ]
+}
+```

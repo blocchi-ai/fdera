@@ -689,6 +689,9 @@ async function roomPlan(room) {
           (updates.length ? ', ' + updates.length + ' agent reports' : '') +
           ', and each agent’s role, model and remaining capacity to ' + lead +
           '. Nothing starts until you review the plan.\n\n' +
+          'Agent timeout: ' + (room.timeoutMinutes || 15) + ' minutes' +
+          (room.edits && room.allowedTools?.length ? '\nClaude may run without asking: ' + room.allowedTools.join(', ') : '') +
+          '\n\n' +
           room.agents.map((a, i) => rooms.agentLabel(a, i, room.agents, roles)).join('\n'),
         confirm: 'Create plan',
       })) !== 1
@@ -838,15 +841,17 @@ async function roomTask(room, task, claudeReady) {
     const result = await coordinator.startAgent(
       exe,
       agent.provider,
-      room.project,
+      agent.folder || room.project,
       rooms.prompt(room, task, roles),
       {
         model: agent.model,
         edits: room.edits,
         commands: agent.provider === 'Antigravity' && room.edits && room.commands === true,
+        timeoutMinutes: room.timeoutMinutes,
+        allowedTools: agent.provider === 'Claude' && room.edits ? room.allowedTools : undefined,
         resume: !!agent.session,
         session: agent.session,
-        project: agent.provider === 'Antigravity' ? rooms.agyProject(room.project)?.id : undefined,
+        project: agent.provider === 'Antigravity' ? rooms.agyProject(agent.folder || room.project)?.id : undefined,
       },
       (id) => {
         if (!agent.session) agent.session = id

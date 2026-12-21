@@ -701,7 +701,9 @@ const sessionPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 // that lets the agent change files but never auto-approves commands.
 // "commands" (Antigravity only) is a second opt-in on top of edits: agy's auto
 // mode runs commands without asking, inside its terminal sandbox.
-function agentArgs(provider, model, { edits = false, commands = false, session, resume = false, project } = {}) {
+function agentArgs(provider, model, { edits = false, commands = false, session, resume = false, project, allowedTools } = {}) {
+  if (allowedTools?.length && (!edits || provider !== 'Claude'))
+    throw Error('Allowed commands need file edits on and only apply to Claude.')
   if (commands && (!edits || provider !== 'Antigravity'))
     throw Error('Commands need file edits on, and only Antigravity uses this setting.')
   if (project !== undefined && project !== null && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(project))
@@ -718,6 +720,7 @@ function agentArgs(provider, model, { edits = false, commands = false, session, 
       'json',
       '--permission-mode',
       edits ? 'acceptEdits' : 'default',
+      ...(allowedTools?.length ? ['--allowedTools', ...allowedTools] : []),
       '--disable-slash-commands',
     ]
   if (provider === 'Codex')
@@ -776,7 +779,10 @@ async function startAgent(exe, provider, cwd, prompt, options = {}, onSession) {
   const pending = run(exe, args, {
     ...opts,
     cwd,
-    timeout: 900000,
+    timeout:
+      Number.isInteger(options.timeoutMinutes) && options.timeoutMinutes >= 5 && options.timeoutMinutes <= 180
+        ? options.timeoutMinutes * 60000
+        : 900000,
     maxBuffer: 16 * 1024 * 1024,
   })
   let buffer = ''

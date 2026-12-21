@@ -139,6 +139,50 @@ function save(rooms, target = file()) {
 }
 const text = (value, max) =>
   typeof value === 'string' && value.trim() && value.length <= max
+// Opt-in room capabilities: per-agent folders, agent timeout, allowed commands.
+const safeTools = ['Read', 'Grep', 'Glob', 'Edit', 'Write']
+const norm = (p) => path.resolve(p).replace(/[\\/]+$/, '').toLowerCase()
+function commonDir(folder) {
+  try {
+    const out = require('node:child_process')
+      .execFileSync('git', ['rev-parse', '--git-common-dir'], { cwd: folder, encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'] })
+      .trim()
+    return out ? norm(path.resolve(folder, out)) : null
+  } catch {
+    return null
+  }
+}
+function checkFolder(folder, project) {
+  if (typeof folder !== 'string' || !path.isAbsolute(folder) || !fs.statSync(folder, { throwIfNoEntry: false })?.isDirectory())
+    throw Error('Agent folder must be an existing absolute folder: ' + folder)
+  if (norm(folder) === norm(project)) return path.resolve(folder)
+  const mine = commonDir(folder)
+  if (!mine || mine !== commonDir(project))
+    throw Error('Agent folder must be the project folder or a git worktree of the same repository: ' + folder)
+  return path.resolve(folder)
+}
+function checkTimeout(value) {
+  if (value === undefined || value === null || value === '') return undefined
+  if (!Number.isInteger(value) || value < 5 || value > 180) throw Error('Agent timeout must be a whole number of minutes from 5 to 180.')
+  return value
+}
+// Claude permission rules the user allows without prompting. Never a blanket Bash.
+function checkTools(value) {
+  if (value === undefined || value === null) return undefined
+  if (!Array.isArray(value) || value.length > 40) throw Error('Allowed commands: up to 40 rules.')
+  const seen = new Set()
+  for (const rule of value) {
+    if (typeof rule !== 'string' || /[\r\n\0]/.test(rule) || rule !== rule.trim())
+      throw Error('Invalid allowed command rule.')
+    if (!safeTools.includes(rule)) {
+      const m = rule.match(/^Bash\(([^()]{1,200})\)$/)
+      if (!m) throw Error('Allowed commands must be Bash(command) rules or one of: ' + safeTools.join(', ') + '. Got: ' + rule.slice(0, 80))
+      if (!m[1].replace(/[\s*:]/g, '')) throw Error('Allowed command rules cannot be only wildcards: ' + rule)
+    }
+    seen.add(rule)
+  }
+  return seen.size ? [...seen] : undefined
+}
 function create(input, checkModel, now = Date.now(), roles = null) {
   const {
     name,
@@ -150,6 +194,8 @@ function create(input, checkModel, now = Date.now(), roles = null) {
     edits = false,
     commands = false,
     allowUnknown = false,
+    timeoutMinutes,
+    allowedTools,
   } = input || {}
   if (!text(name, 80)) throw Error('Name the room (up to 80 characters).')
   if (
@@ -165,7 +211,10 @@ function create(input, checkModel, now = Date.now(), roles = null) {
   if (typeof edits !== 'boolean' || typeof allowUnknown !== 'boolean' || typeof commands !== 'boolean')
     throw Error('Invalid room options.')
   if (commands && !edits) throw Error('Letting Antigravity run commands needs file edits on.')
-  return {
+  const timeout = checkTimeout(timeoutMinutes)
+  const tools = checkTools(allowedTools)
+  if (tools && !edits) throw Error('Allowed commands need file edits on.')
+  const made = {
     id: 'room-' + now.toString(36) + Math.random().toString(36).slice(2, 6),
     name: name.trim(),
     project,
@@ -175,7 +224,9 @@ function create(input, checkModel, now = Date.now(), roles = null) {
       if (!providers.includes(a?.provider)) throw Error('Unsupported agent.')
       const known = roles || loadRoles(project)
       if (a.role && !known.some((r) => r.id === a.role)) throw Error('Unknown role: ' + a.role)
-      return { provider: a.provider, model: checkModel(a.model || ''), role: a.role || '' }
+      const out = { provider: a.provider, model: checkModel(a.model || ''), role: a.role || '' }
+      if (a.folder !== undefined && a.folder !== null && a.folder !== '') out.folder = checkFolder(a.folder, project)
+      return out
     }),
     brief: brief.trim(),
     edits,
@@ -188,6 +239,18 @@ function create(input, checkModel, now = Date.now(), roles = null) {
     tasks: [],
     thread: [{ at: now, from: 'You', kind: 'brief', text: brief.trim() }],
   }
+  if (timeout) made.timeoutMinutes = timeout
+  if (tools) made.allowedTools = tools
+  if (edits) {
+    const used = new Set()
+    for (const a of made.agents) {
+      if (!a.folder) continue
+      const k = norm(a.folder)
+      if (used.has(k)) throw Error('Two agents cannot share a folder when edits are on: ' + a.folder)
+      used.add(k)
+    }
+  }
+  return made
 }
 function sessionKey(agent) {
   return agent.session ? sessionPrefix[agent.provider] + ':' + agent.session : null
@@ -199,7 +262,8 @@ function agentLabel(agent, index, agents, roles = []) {
     (role ? role.name + ' · ' : '') +
     agent.provider +
     (same ? ' ' + (agents.slice(0, index + 1).filter((a) => a.provider === agent.provider).length) : '') +
-    (agent.model ? ' (' + agent.model.replace('@', ' · ') + ')' : '')
+    (agent.model ? ' (' + agent.model.replace('@', ' · ') + ')' : '') +
+    (agent.folder ? ' @ ' + agent.folder : '')
   )
 }
 // What the coordinator sees: the goal, the user's notes, earlier reports and
@@ -288,7 +352,10 @@ function prompt(room, task, roles = []) {
       (room.edits
         ? 'You may edit files needed for your assignment. '
         : 'This round is read-only: investigate and report, do not change files. ') +
-      'Ask for approval instead of running destructive or outward-facing actions (deploys, pushes, deletions, messages).',
+      'Ask for approval instead of running destructive or outward-facing actions (deploys, pushes, deletions, messages).' +
+      (room.edits && room.allowedTools?.length && room.agents[task.slot].provider === 'Claude'
+        ? ' Only these tools and commands are pre-approved: ' + room.allowedTools.join(', ') + '. Any command not on this list is refused, so do not rely on it.'
+        : ' Commands that need approval are refused in this background run.'),
     ...(role
       ? ['', '## Your role: ' + role.name, role.body, ...(role.skills.length ? ['', 'Use these skills if they are available to you: ' + role.skills.join(', ') + '.'] : [])]
       : []),
@@ -322,6 +389,8 @@ module.exports = {
   load,
   save,
   create,
+  safeTools,
+  checkTools,
   sessionKey,
   agentLabel,
   planInput,
