@@ -711,15 +711,18 @@ function renderRoom() {
   $('roomScope').textContent =
     'Room · ' + roomBase(room.project) + ' · ' + room.project + (room.edits ? ' · agents may edit files' + (room.commands ? ' · Antigravity may run commands' : '') : ' · read-only')
   $('roomName').textContent = room.name
-  $('roomState').textContent =
-    roomPending === 'plan' ? 'Planning…' : roomPending === 'start' ? 'Starting…' : room.state
+  $('roomState').textContent = room.otherProcess
+    ? 'Running in another Fdera process · read-only here'
+    : roomPending === 'plan' ? 'Planning…' : roomPending === 'start' ? 'Starting…' : room.state
   $('roomState').className = 'pill ' + stateTone(room.state)
   const plan = $('roomPlan'),
     start = $('roomStart')
   plan.textContent = room.tasks.length ? 'Plan next round' : 'Create plan'
-  plan.disabled = running || !!roomPending
+  plan.disabled = running || !!roomPending || !!room.otherProcess
   start.textContent = proposed ? 'Review and start ' + proposed : 'Start agents'
-  start.disabled = running || !proposed || !!roomPending
+  start.disabled = running || !proposed || !!roomPending || !!room.otherProcess
+  if (room.otherProcess) plan.title = start.title = 'This room is running in another Fdera process'
+  else plan.title = start.title = ''
   const agents = $('roomAgents')
   agents.replaceChildren(make('h2', 'Team'))
   const lead = make('section', '', 'roomagentcard lead' + (feedFilter === 'room' ? ' watched' : ''))

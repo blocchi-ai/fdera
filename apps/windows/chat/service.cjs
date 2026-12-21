@@ -616,26 +616,45 @@ async function cleanup({ project, provider, model = '', tasks = [], notes = '' }
   })
   return key
 }
-let roomList = rooms.load()
-// Work that was running when Fdera stopped cannot be followed any more.
-for (const r of roomList)
-  for (const t of r.tasks || [])
-    if (/^(Queued|Waiting|Starting|Continuing|Working)/.test(t.state)) {
-      t.state = 'Interrupted · open its session to check'
-      r.state = 'Round interrupted'
-    }
 const roomBusy = new Set()
+const busyTask = rooms.busyPattern
+// Rooms are shared with any other Fdera process using the same data folder.
+const roomStore = rooms.openStore(undefined, {
+  busy: (r) => roomBusy.has(r.id) || r.tasks?.some((t) => busyTask.test(t.state)),
+})
+const roomList = roomStore.list
+// Running work whose owning process is gone cannot be followed any more;
+// rooms another live process runs are left alone.
+if (rooms.interruptStale(roomList))
+  try {
+    roomStore.save()
+  } catch {}
 function publishRooms() {
-  send('rooms', roomList)
+  send(
+    'rooms',
+    roomList.map((r) => (rooms.ownedByOther(r) ? { ...r, otherProcess: true } : r)),
+  )
 }
 function storeRooms() {
   try {
-    rooms.save(roomList)
+    roomStore.save()
   } catch (e) {
     send('error', 0, 'Could not save rooms: ' + e.message)
   }
   publishRooms()
 }
+const inOtherProcess = (room) => {
+  if (rooms.ownedByOther(room)) throw Error('This room is running in another Fdera process. Wait for it to finish.')
+}
+// Pick up changes other processes make, and keep our heartbeat fresh.
+fs.watchFile(rooms.file(), { interval: 1500, persistent: false }, () => {
+  try {
+    if (roomStore.reload()) publishRooms()
+  } catch {}
+})
+setInterval(() => {
+  if (roomList.some((r) => roomBusy.has(r.id) || r.tasks?.some((t) => busyTask.test(t.state)))) storeRooms()
+}, rooms.heartbeatMs).unref()
 function findRoom(id) {
   const room = roomList.find((r) => r.id === id)
   if (!room) throw Error('Room not found. It may have been deleted.')
@@ -646,7 +665,6 @@ function roomLog(room, from, kind, text) {
   room.thread = room.thread.slice(-200)
   room.updated = Date.now()
 }
-const busyTask = /^(Queued|Waiting|Starting|Continuing|Working)/
 const roomRunning = (room) => room.tasks.some((t) => busyTask.test(t.state))
 async function modelCatalog() {
   if (modelList) return modelList
@@ -657,6 +675,7 @@ async function modelCatalog() {
   }
 }
 async function roomPlan(room) {
+  inOtherProcess(room)
   if (roomBusy.has(room.id) || roomRunning(room))
     throw Error('Agents in this room are still working.')
   if (planning) throw Error('A plan is already running')
@@ -717,6 +736,7 @@ async function roomPlan(room) {
 // The page shows the plan for review; this receives what the user approved:
 // which assignments to run and their (possibly edited) text.
 async function roomStart(room, approved, commands) {
+  inOtherProcess(room)
   if (roomBusy.has(room.id) || roomRunning(room))
     throw Error('Agents in this room are still working.')
   const proposed = room.tasks.filter((t) => t.state === 'Proposed')
@@ -896,6 +916,7 @@ async function room(value) {
     return created.id
   }
   const target = findRoom(id)
+  if (action === 'note' || action === 'plan' || action === 'start') inOtherProcess(target)
   if (action === 'plan') return roomPlan(target)
   if (action === 'start') return roomStart(target, value.approved, value.commands)
   if (action === 'note') {
@@ -905,7 +926,8 @@ async function room(value) {
   }
   if (action === 'remove') {
     if (roomRunning(target)) throw Error('Wait for the agents to finish first.')
-    roomList = roomList.filter((r) => r !== target)
+    inOtherProcess(target)
+    roomStore.remove(target)
     storeRooms()
     return true
   }

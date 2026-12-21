@@ -688,3 +688,67 @@ test('Planner failures show the provider message, and unreadable plans are told 
   // agent failures use the room's own timeout in minutes
   assert(c.failureReason('Claude', '', { killed: true }, 45).includes('45-minute'))
 })
+test('Two Fdera processes share rooms.json without wiping each other', () => {
+  const os = require('node:os'), fsx = require('node:fs'), pathx = require('node:path')
+  const rooms = require('./rooms.cjs')
+  const dir = fsx.mkdtempSync(pathx.join(os.tmpdir(), 'fdera-share-'))
+  const file = pathx.join(dir, 'rooms.json')
+  const A = { pid: 111, startedAt: 1 }, B = { pid: 222, startedAt: 2 }
+  const running = new Set()
+  const room = (id, updated, extra = {}) => ({ id, name: id, created: updated, updated, tasks: [], thread: [], ...extra })
+  try {
+    const a = rooms.openStore(file, { me: A, busy: (r) => running.has('A' + r.id) })
+    const b = rooms.openStore(file, { me: B, busy: (r) => running.has('B' + r.id) })
+    a.list.push(room('r1', 10)); a.save()
+    b.list.push(room('r2', 20)); b.save() // does not wipe r1
+    assert.deepEqual(JSON.parse(fsx.readFileSync(file, 'utf8')).map((r) => r.id).sort(), ['r1', 'r2'])
+    // A reloads B's change; its own write is not an external change
+    assert.equal(a.reload(), true)
+    assert.deepEqual(a.list.map((r) => r.id).sort(), ['r1', 'r2'])
+    assert.equal(a.reload(), false)
+    assert.equal(b.reload(), false)
+    // newer copy wins on save; rooms we run keep our copy
+    b.list.find((r) => r.id === 'r1').updated = 50
+    b.list.find((r) => r.id === 'r1').summary = 'from B'
+    b.save()
+    a.list.find((r) => r.id === 'r2').summary = 'A edit older'
+    a.save()
+    assert.equal(a.list.find((r) => r.id === 'r1').summary, 'from B')
+    running.add('Ar2')
+    b.list.find((r) => r.id === 'r2').updated = 999
+    b.list.find((r) => r.id === 'r2').summary = 'B newer'
+    b.save()
+    a.list.find((r) => r.id === 'r2').summary = 'A running'
+    a.save()
+    assert.equal(JSON.parse(fsx.readFileSync(file, 'utf8')).find((r) => r.id === 'r2').summary, 'A running')
+    assert.equal(JSON.parse(fsx.readFileSync(file, 'utf8')).find((r) => r.id === 'r2').owner.pid, 111)
+    running.delete('Ar2')
+    a.list.find((r) => r.id === 'r2').updated = 1000
+    a.save()
+    assert.equal(a.list.find((r) => r.id === 'r2').owner, undefined)
+    // removal sticks, even after the other process saves
+    a.remove(a.list.find((r) => r.id === 'r1'))
+    a.save()
+    b.save()
+    assert(!JSON.parse(fsx.readFileSync(file, 'utf8')).some((r) => r.id === 'r1') || b.list.some((r) => r.id === 'r1') === false)
+    assert.deepEqual(a.list.map((r) => r.id), ['r2'])
+    // ownership: live owner keeps its tasks, stale or dead owner is interrupted
+    const now = 1_000_000
+    const task = () => [{ slot: 0, state: 'Working' }]
+    const owned = (owner) => room('x', 1, { tasks: task(), owner })
+    const alive = (pid) => pid === 222
+    const live = [owned({ pid: 222, startedAt: 2, at: now - 5000 })]
+    assert.equal(rooms.interruptStale(live, now, A, alive), false)
+    assert.equal(live[0].tasks[0].state, 'Working')
+    assert.equal(rooms.ownedByOther(live[0], now, A, alive), true)
+    assert.equal(rooms.ownedByOther(live[0], now, B, alive), false)
+    for (const owner of [{ pid: 222, startedAt: 2, at: now - 61000 }, { pid: 333, startedAt: 3, at: now - 1000 }, undefined]) {
+      const list = [owned(owner)]
+      assert.equal(rooms.interruptStale(list, now, A, alive), true)
+      assert(list[0].tasks[0].state.startsWith('Interrupted'))
+      assert.equal(list[0].state, 'Round interrupted')
+    }
+  } finally {
+    fsx.rmSync(dir, { recursive: true, force: true })
+  }
+})

@@ -137,6 +137,120 @@ function save(rooms, target = file()) {
   fs.writeFileSync(temp, JSON.stringify(rooms, null, 1))
   fs.renameSync(temp, target)
 }
+// Several Fdera processes may share rooms.json (the app and a headless
+// service). Each stamps the rooms it runs with an owner and a heartbeat, saves
+// merge instead of overwrite, and a process only interrupts rooms whose owner
+// is gone.
+const startedAt = Math.round(Date.now() - process.uptime() * 1000)
+const self = { pid: process.pid, startedAt }
+const heartbeatMs = 10000
+const staleMs = 60000
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (e) {
+    return e.code === 'EPERM'
+  }
+}
+// True when another live process owns this room right now.
+function ownedByOther(room, now = Date.now(), me = self, alive = pidAlive) {
+  const o = room?.owner
+  if (!o || !Number.isInteger(o.pid)) return false
+  if (o.pid === me.pid && o.startedAt === me.startedAt) return false
+  if (o.pid === me.pid) return false // same pid, older start: a dead predecessor
+  return now - (o.at || 0) < staleMs && alive(o.pid)
+}
+const busyPattern = /^(Queued|Waiting|Starting|Continuing|Working)/
+// At startup: running work whose owner is gone cannot be followed any more.
+function interruptStale(list, now = Date.now(), me = self, alive = pidAlive) {
+  let changed = false
+  for (const r of list)
+    for (const t of r.tasks || [])
+      if (busyPattern.test(t.state) && !ownedByOther(r, now, me, alive)) {
+        t.state = 'Interrupted · open its session to check'
+        r.state = 'Round interrupted'
+        delete r.owner
+        changed = true
+      }
+  return changed
+}
+const stamp = (r) => [r.updated || 0, r.owner?.at || 0]
+const newer = (a, b) => stamp(a)[0] > stamp(b)[0] || (stamp(a)[0] === stamp(b)[0] && stamp(a)[1] > stamp(b)[1])
+// Merge this process's rooms with the file's, by id. keep(room) forces the
+// local copy (rooms this process is running); removed ids stay removed; a
+// room we knew of that is gone from the file was removed elsewhere.
+function mergeRooms(local, disk, { keep = () => false, removed = new Set(), known = new Set() } = {}) {
+  const onDisk = new Map(disk.map((r) => [r.id, r]))
+  const out = []
+  for (const r of local) {
+    if (removed.has(r.id)) continue
+    const d = onDisk.get(r.id)
+    if (!d) {
+      if (known.has(r.id) && !keep(r)) continue
+      out.push(r)
+    } else out.push(keep(r) || !newer(d, r) ? r : d)
+    onDisk.delete(r.id)
+  }
+  for (const d of onDisk.values()) if (!removed.has(d.id)) out.push(d)
+  return out.sort((a, b) => (b.created || 0) - (a.created || 0))
+}
+const hashOf = (text) => require('node:crypto').createHash('sha1').update(text).digest('hex')
+function readRaw(target) {
+  try {
+    const text = fs.readFileSync(target, 'utf8')
+    const parsed = JSON.parse(text)
+    return { text, rooms: Array.isArray(parsed) ? parsed.filter((r) => r && r.id) : [] }
+  } catch {
+    return { text: '', rooms: [] }
+  }
+}
+// busy(room): this process is planning or running it right now.
+function openStore(target = file(), { busy = () => false, me = self, alive = pidAlive } = {}) {
+  const first = readRaw(target)
+  const store = {
+    list: first.rooms,
+    removed: new Set(),
+    known: new Set(first.rooms.map((r) => r.id)),
+    hash: hashOf(first.text),
+    remove(room) {
+      store.removed.add(room.id)
+      const i = store.list.indexOf(room)
+      if (i >= 0) store.list.splice(i, 1)
+    },
+    merge(disk) {
+      const merged = mergeRooms(store.list, disk, { keep: busy, removed: store.removed, known: store.known })
+      store.list.splice(0, store.list.length, ...merged)
+      store.known = new Set(disk.map((r) => r.id))
+    },
+    // Stamp rooms this process runs, merge with the file, write atomically.
+    save(now = Date.now()) {
+      for (const r of store.list) {
+        if (busy(r)) r.owner = { pid: me.pid, startedAt: me.startedAt, at: now }
+        else if (r.owner && r.owner.pid === me.pid) delete r.owner
+      }
+      store.merge(readRaw(target).rooms)
+      const text = JSON.stringify(store.list, null, 1)
+      fs.mkdirSync(path.dirname(target), { recursive: true })
+      const temp = target + '.' + process.pid + '.tmp'
+      fs.writeFileSync(temp, text)
+      fs.renameSync(temp, target)
+      store.hash = hashOf(text)
+      store.known = new Set(store.list.map((r) => r.id))
+    },
+    // Called when the file changed on disk. False for our own writes.
+    reload() {
+      const disk = readRaw(target)
+      const h = hashOf(disk.text)
+      if (h === store.hash) return false
+      store.hash = h
+      const before = JSON.stringify(store.list)
+      store.merge(disk.rooms)
+      return JSON.stringify(store.list) !== before
+    },
+  }
+  return store
+}
 const text = (value, max) =>
   typeof value === 'string' && value.trim() && value.length <= max
 // Opt-in room capabilities: per-agent folders, agent timeout, allowed commands.
@@ -389,6 +503,13 @@ module.exports = {
   load,
   save,
   create,
+  openStore,
+  mergeRooms,
+  interruptStale,
+  ownedByOther,
+  pidAlive,
+  heartbeatMs,
+  busyPattern,
   safeTools,
   checkTools,
   sessionKey,
